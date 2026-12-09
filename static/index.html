@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0f14">
+<title>Daytrader Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #121821; --line: #1f2a36; --text: #d8e1ea; --dim: #7a8a9a;
+    --green: #3ddc97; --red: #ff5c6c; --amber: #ffb84d; --blue: #5aa9ff;
+    --mono: "JetBrains Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 Inter, system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  h1 { font: 600 14px var(--mono); letter-spacing: .08em; margin: 0 8px 0 0; }
+  .pill { font: 600 10px var(--mono); padding: 3px 8px; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap; }
+  .c-blue { color: var(--blue); } .c-red { color: var(--red); } .c-green { color: var(--green); } .c-dim { color: var(--dim); } .c-amber { color: var(--amber); }
+  #kill { margin-left: auto; background: transparent; color: var(--red); border: 1px solid var(--red); border-radius: 6px; padding: 7px 12px; font: 600 11px var(--mono); cursor: pointer; }
+  #kill:hover { background: var(--red); color: var(--bg); }
+  main { display: grid; gap: 12px; padding: 12px 16px 32px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); max-width: 1280px; margin: 0 auto; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; min-width: 0; }
+  .wide { grid-column: 1 / -1; }
+  .panel h2 { margin: 0 0 12px; font: 600 11px var(--mono); color: var(--dim); letter-spacing: .1em; display: flex; justify-content: space-between; align-items: center; }
+  .hero { display: flex; flex-wrap: wrap; gap: 20px 40px; align-items: flex-end; }
+  .hero .big { font: 600 36px var(--mono); letter-spacing: -.02em; }
+  .k { color: var(--dim); font-size: 12px; }
+  .v { font: 600 18px var(--mono); }
+  .up { color: var(--green); } .down { color: var(--red); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 12px 16px; }
+  .tabs button { background: none; border: 1px solid var(--line); color: var(--dim); font: 600 10px var(--mono); padding: 3px 8px; border-radius: 5px; cursor: pointer; margin-left: 4px; }
+  .tabs button.on { color: var(--text); border-color: var(--dim); }
+  .chart { position: relative; }
+  svg { width: 100%; height: 180px; display: block; overflow: visible; }
+  .axis { display: flex; justify-content: space-between; color: var(--dim); font: 11px var(--mono); margin-top: 6px; }
+  #tip { position: absolute; top: 0; pointer-events: none; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: 11px var(--mono); display: none; white-space: nowrap; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+  th { text-align: right; color: var(--dim); font-weight: 400; padding: 4px 6px; white-space: nowrap; }
+  td { text-align: right; padding: 6px; border-top: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; padding-left: 0; }
+  .empty { color: var(--dim); }
+  .ev { padding: 8px 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 48px 70px 1fr; gap: 8px; }
+  .ev .t { color: var(--dim); font: 12px var(--mono); }
+  .ev .tag { font: 600 10px var(--mono); padding-top: 2px; }
+  .ev .body { white-space: pre-wrap; word-break: break-word; }
+  .tag.trade { color: var(--green); } .tag.blocked, .tag.halted, .tag.error { color: var(--red); }
+  .tag.summary { color: var(--blue); } .tag.flatten { color: var(--amber); } .tag.thought, .tag.start { color: var(--dim); }
+  .limits { color: var(--dim); font-size: 12px; margin-top: 12px; }
+  #err { display: none; margin: 12px 16px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 8px; color: var(--red); font-size: 13px; }
+  #feed { max-height: 520px; overflow-y: auto; }
+  @media (max-width: 520px) {
+    .hero .big { font-size: 30px; }
+    .ev { grid-template-columns: 44px 1fr; } .ev .tag { grid-column: 2; grid-row: 1; } .ev .body { grid-column: 1 / -1; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>DAYTRADER</h1>
+  <span id="mode" class="pill c-blue">PAPER</span>
+  <span id="market" class="pill c-dim">MARKET —</span>
+  <span id="agent" class="pill c-dim">AGENT —</span>
+  <button id="kill" title="Close every position now">CLOSE ALL</button>
+</header>
+<div id="err"></div>
+<main>
+  <section class="panel wide">
+    <h2>PAPER BALANCE <span class="c-dim" id="updated"></span></h2>
+    <div class="hero">
+      <div><div class="k">Equity</div><div class="big" id="equity">—</div></div>
+      <div><div class="k">Today</div><div class="v" id="pnl">—</div></div>
+      <div><div class="k">Last 30 days</div><div class="v" id="month">—</div></div>
+      <div><div class="k">Cash</div><div class="v" id="cash">—</div></div>
+      <div><div class="k">Buying power</div><div class="v" id="bp">—</div></div>
+    </div>
+  </section>
+
+  <section class="panel wide">
+    <h2>EQUITY <span class="tabs"><button data-r="today" class="on">TODAY</button><button data-r="month">30D</button></span></h2>
+    <div class="chart"><svg id="curve" viewBox="0 0 600 180" preserveAspectRatio="none"></svg><div id="tip"></div></div>
+    <div class="axis"><span id="ax0"></span><span id="axr"></span><span id="ax1"></span></div>
+  </section>
+
+  <section class="panel">
+    <h2>TODAY'S STATS</h2>
+    <div class="grid" id="statsToday"></div>
+  </section>
+  <section class="panel">
+    <h2>LAST 30 DAYS</h2>
+    <div class="grid" id="statsAll"></div>
+    <div class="limits" id="limits"></div>
+  </section>
+
+  <section class="panel wide">
+    <h2>OPEN POSITIONS</h2>
+    <div id="positions" class="empty">None open</div>
+  </section>
+
+  <section class="panel wide">
+    <h2>CLOSED TRADES</h2>
+    <div id="trades" class="empty">No completed trades yet</div>
+  </section>
+
+  <section class="panel wide">
+    <h2>AGENT FEED</h2>
+    <div id="feed" class="empty">Waiting for the agent…</div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const usd = (n, sign) => (n < 0 ? "-" : sign && n > 0 ? "+" : "") + "$" + Math.abs(n).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const cls = n => n > 0 ? "up" : n < 0 ? "down" : "";
+const esc = s => String(s).replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
+let range = "today", last = null;
+
+function statGrid(s) {
+  const pf = s.profit_factor == null ? (s.count ? "∞" : "—") : s.profit_factor.toFixed(2);
+  const items = [
+    ["Trades", s.count, ""], ["Win rate", s.count ? s.win_rate.toFixed(0) + "%" : "—", ""],
+    ["Realized P&L", usd(s.realized_pnl, true), cls(s.realized_pnl)], ["Wins / losses", `${s.wins} / ${s.losses}`, ""],
+    ["Avg win", s.wins ? usd(s.avg_win, true) : "—", "up"], ["Avg loss", s.losses ? usd(s.avg_loss, true) : "—", "down"],
+    ["Best", s.count ? usd(s.best, true) : "—", cls(s.best)], ["Worst", s.count ? usd(s.worst, true) : "—", cls(s.worst)],
+    ["Profit factor", pf, ""], ["Avg hold", s.count ? Math.round(s.avg_hold_min) + " min" : "—", ""],
+  ];
+  return items.map(([k, v, c]) => `<div><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join("");
+}
+
+function drawCurve() {
+  const pts = (last && (range === "today" ? last.equity_today : last.equity_month)) || [];
+  const svg = $("curve"), W = 600, H = 180;
+  if (pts.length < 2) {
+    svg.innerHTML = `<text x="300" y="95" fill="#7a8a9a" text-anchor="middle" font-size="12">${range === "today" ? "Fills in once the market opens" : "Not enough history yet"}</text>`;
+    $("ax0").textContent = $("ax1").textContent = $("axr").textContent = ""; svg._pts = null; return;
+  }
+  const ys = pts.map(p => p.equity), base = ys[0];
+  const lo = Math.min(...ys, base), hi = Math.max(...ys, base), span = hi - lo || 1;
+  const X = i => i / (pts.length - 1) * W, Y = v => H - 8 - (v - lo) / span * (H - 16);
+  const line = pts.map((p, i) => `${i ? "L" : "M"}${X(i).toFixed(1)},${Y(p.equity).toFixed(1)}`).join(" ");
+  const up = ys.at(-1) >= base, col = up ? "#3ddc97" : "#ff5c6c";
+  svg.innerHTML = `<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".25"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>
+    <line x1="0" x2="${W}" y1="${Y(base)}" y2="${Y(base)}" stroke="#1f2a36" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>
+    <path d="${line} L${W},${H} L0,${H} Z" fill="url(#g)"/>
+    <path d="${line}" fill="none" stroke="${col}" stroke-width="2" vector-effect="non-scaling-stroke"/>
+    <line id="cross" y1="0" y2="${H}" stroke="#7a8a9a" stroke-width="1" vector-effect="non-scaling-stroke" style="display:none"/>`;
+  const fmt = t => new Date(t * 1000).toLocaleString([], range === "today" ? {hour: "numeric", minute: "2-digit"} : {month: "short", day: "numeric"});
+  $("ax0").textContent = fmt(pts[0].t); $("ax1").textContent = fmt(pts.at(-1).t);
+  const ch = ys.at(-1) - base; $("axr").innerHTML = `<span class="${cls(ch)}">${usd(ch, true)} (${(ch / base * 100).toFixed(2)}%)</span>`;
+  svg._pts = {pts, fmt};
+}
+
+function hover(ev) {
+  const svg = $("curve"), d = svg._pts, tip = $("tip");
+  if (!d) return;
+  const r = svg.getBoundingClientRect(), x = ((ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left) / r.width;
+  const i = Math.max(0, Math.min(d.pts.length - 1, Math.round(x * (d.pts.length - 1))));
+  const cross = svg.querySelector("#cross"), px = i / (d.pts.length - 1) * 600;
+  cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.style.display = "";
+  tip.style.display = "block"; tip.textContent = `${d.fmt(d.pts[i].t)}  ${usd(d.pts[i].equity)}`;
+  tip.style.left = Math.min(Math.max(0, i / (d.pts.length - 1) * r.width - tip.offsetWidth / 2), r.width - tip.offsetWidth) + "px";
+}
+$("curve").addEventListener("mousemove", hover); $("curve").addEventListener("touchmove", hover, {passive: true});
+$("curve").addEventListener("mouseleave", () => { $("tip").style.display = "none"; const c = $("curve").querySelector("#cross"); if (c) c.style.display = "none"; });
+
+function bodyFor(e) {
+  if (e.type === "trade") return `${e.side.toUpperCase()} ${e.qty} ${e.symbol} @ ~${usd(e.price)} — ${e.reason}`;
+  if (e.type === "blocked") return `${e.side} ${e.qty} ${e.symbol} blocked: ${e.why}`;
+  if (e.type === "summary") return e.summary + (e.notes ? `\nPlan: ${e.notes}` : "");
+  if (e.type === "start") return `Agent started (${e.mode}, ${e.model})`;
+  return e.text || e.why || e.error || "";
+}
+
+async function refresh() {
+  let s;
+  try { s = await (await fetch("/api/state")).json(); } catch (e) { $("err").style.display = "block"; $("err").textContent = "Can't reach the server."; return; }
+  last = s;
+  $("err").style.display = s.error ? "block" : "none"; $("err").textContent = s.error ? "Alpaca error: " + s.error : "";
+  $("mode").textContent = s.mode; $("mode").className = "pill " + (s.mode === "LIVE" ? "c-red" : "c-blue");
+  if (s.clock) { $("market").textContent = s.clock.is_open ? "MARKET OPEN" : "MARKET CLOSED"; $("market").className = "pill " + (s.clock.is_open ? "c-green" : "c-dim"); }
+  const ag = s.agent || {};
+  $("agent").textContent = ag.running ? "AGENT RUNNING" : ag.crashed ? "AGENT STOPPED" : "AGENT OFF";
+  $("agent").className = "pill " + (ag.running ? "c-green" : "c-red");
+  $("updated").textContent = "updated " + new Date().toLocaleTimeString([], {hour: "numeric", minute: "2-digit", second: "2-digit"});
+
+  if (s.account) {
+    const a = s.account;
+    $("equity").textContent = usd(a.equity); $("cash").textContent = usd(a.cash); $("bp").textContent = usd(a.buying_power);
+    $("pnl").textContent = `${usd(a.day_pnl, true)} (${a.day_pnl_pct.toFixed(2)}%)`; $("pnl").className = "v " + cls(a.day_pnl);
+    const m = s.equity_month || [];
+    if (m.length) { const ch = a.equity - m[0].equity; $("month").textContent = `${usd(ch, true)} (${(ch / m[0].equity * 100).toFixed(2)}%)`; $("month").className = "v " + cls(ch); }
+  }
+  if (s.stats) { $("statsToday").innerHTML = statGrid(s.stats.today); $("statsAll").innerHTML = statGrid(s.stats.all_time); }
+  const L = s.limits;
+  $("limits").textContent = `Guardrails: ${L.max_position_pct}% per position · ${L.max_positions} positions · ${L.max_trades} trades/day · stops at -${L.daily_loss_pct}%`;
+
+  const pos = s.positions || [];
+  $("positions").className = pos.length ? "scroll" : "empty";
+  $("positions").innerHTML = pos.length ? `<table><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>Now</th><th>Value</th><th>P&amp;L</th></tr>` +
+    pos.map(p => `<tr><td>${p.symbol}</td><td>${p.qty}</td><td>${p.avg_entry.toFixed(2)}</td><td>${p.price.toFixed(2)}</td><td>${usd(p.market_value)}</td>
+      <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl, true)} (${p.unrealized_pnl_pct.toFixed(1)}%)</td></tr>`).join("") + `</table>` : "None open";
+
+  const tr = (s.stats && s.stats.trades) || [];
+  $("trades").className = tr.length ? "scroll" : "empty";
+  $("trades").innerHTML = tr.length ? `<table><tr><th>Symbol</th><th>Closed</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Held</th><th>P&amp;L</th></tr>` +
+    tr.map(t => `<tr><td>${t.symbol}</td><td>${t.closed}</td><td>${t.qty}</td><td>${t.entry.toFixed(2)}</td><td>${t.exit.toFixed(2)}</td>
+      <td>${Math.round(t.minutes)}m</td><td class="${cls(t.pnl)}">${usd(t.pnl, true)} (${t.pnl_pct.toFixed(1)}%)</td></tr>`).join("") + `</table>` : "No completed trades yet";
+
+  drawCurve();
+  const ev = (s.events || []).slice().reverse();
+  $("feed").className = ev.length ? "" : "empty";
+  $("feed").innerHTML = ev.length ? ev.map(e => `<div class="ev"><span class="t">${e.ts.slice(11, 16)}</span>
+    <span class="tag ${e.type}">${e.type.toUpperCase()}</span><span class="body">${esc(bodyFor(e))}</span></div>`).join("") : "Waiting for the agent…";
+}
+
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
+  range = b.dataset.r; document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b)); drawCurve();
+});
+$("kill").onclick = async () => {
+  if (!confirm("Close every open position right now?")) return;
+  await fetch("/api/flatten", {method: "POST"}); refresh();
+};
+refresh(); setInterval(refresh, 10000);
+</script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+alpaca-py
+anthropic
+flask
+python-dotenv
