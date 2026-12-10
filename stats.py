@@ -6,27 +6,41 @@ ET = ZoneInfo("America/New_York")
 
 
 def round_trips(fills):
-    """Match each sell against earlier buys of the same symbol (first in, first out)."""
-    open_lots = defaultdict(deque)  # symbol -> deque of [qty, price, time]
+    """Match fills into round trips, long or short, first in first out.
+
+    A buy with no short lot opens a long. A sell with no long lot opens a short.
+    Covering a short profits when the buy is cheaper than the sale.
+    """
+    open_lots = defaultdict(deque)  # symbol -> deque of [signed qty, price, time]
     trades = []
     for f in sorted(fills, key=lambda f: f["time"]):
         lots = open_lots[f["symbol"]]
-        if f["side"] == "buy":
-            lots.append([f["qty"], f["price"], f["time"]])
-            continue
-        qty = f["qty"]
-        while qty > 0 and lots:
+        signed = f["qty"] if f["side"] == "buy" else -f["qty"]
+        while abs(signed) > 1e-9 and lots and (lots[0][0] > 0) != (signed > 0):
             lot = lots[0]
-            used = min(qty, lot[0])
-            pnl = (f["price"] - lot[1]) * used
-            trades.append({"symbol": f["symbol"], "qty": used, "entry": lot[1], "exit": f["price"],
+            used = min(abs(signed), abs(lot[0]))
+            long_lot = lot[0] > 0
+            entry, exit_px = lot[1], f["price"]
+            if long_lot:
+                pnl = (exit_px - entry) * used
+                pnl_pct = (exit_px / entry - 1) * 100
+                side = "long"
+                lot[0] -= used
+            else:
+                pnl = (entry - exit_px) * used
+                pnl_pct = (entry - exit_px) / entry * 100 if entry else 0
+                side = "short"
+                lot[0] += used
+            trades.append({"symbol": f["symbol"], "side": side, "qty": used,
+                           "entry": entry, "exit": exit_px,
                            "opened": lot[2], "closed": f["time"], "pnl": pnl,
-                           "pnl_pct": (f["price"] / lot[1] - 1) * 100,
+                           "pnl_pct": pnl_pct,
                            "minutes": (f["time"] - lot[2]).total_seconds() / 60})
-            lot[0] -= used
-            qty -= used
-            if lot[0] <= 0:
+            signed = signed + used if signed < 0 else signed - used
+            if abs(lot[0]) <= 1e-9:
                 lots.popleft()
+        if abs(signed) > 1e-9:
+            lots.append([signed, f["price"], f["time"]])
     return trades
 
 

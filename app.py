@@ -49,7 +49,8 @@ def index():
 @app.route("/api/state")
 @protected
 def state():
-    out = {"mode": "LIVE" if config.LIVE else "PAPER", "agent": agent_status, "limits": {
+    out = {"mode": "LIVE" if config.LIVE else "PAPER", "agent": agent_status,
+           "watchlist": config.WATCHLIST, "limits": {
         "max_position_pct": config.MAX_POSITION_PCT, "max_positions": config.MAX_OPEN_POSITIONS,
         "max_trades": config.MAX_TRADES_PER_DAY, "daily_loss_pct": config.DAILY_LOSS_LIMIT_PCT}}
     try:

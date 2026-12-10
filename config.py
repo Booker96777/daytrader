@@ -28,15 +28,29 @@ CYCLE_MINUTES = _i("CYCLE_MINUTES", 5)          # how often the agent wakes up
 MAX_TOOL_STEPS = _i("MAX_TOOL_STEPS", 12)       # tool calls allowed per cycle
 
 # --- What it may trade --------------------------------------------------
-WATCHLIST = [s.strip().upper() for s in os.getenv(
-    "WATCHLIST", "SPY,QQQ,AAPL,MSFT,NVDA,AMD,TSLA,META,AMZN,GOOGL").split(",") if s.strip()]
+# Liquid names the cycle can scan in one batched data request. Override with WATCHLIST.
+DEFAULT_WATCHLIST = "SPY,QQQ,IWM,AAPL,NVDA,MSFT,TSLA,AMD"
+
+
+def parse_watchlist(raw=None, default=DEFAULT_WATCHLIST):
+    """Split a comma-separated symbol list. None uses the default; blanks are dropped."""
+    if raw is None:
+        raw = default
+    return [s.strip().upper() for s in str(raw).split(",") if s.strip()]
+
+
+WATCHLIST = parse_watchlist(os.getenv("WATCHLIST"))
 
 # --- Hard risk limits (enforced in code, the agent cannot override) -----
-MAX_POSITION_PCT = _f("MAX_POSITION_PCT", 10)   # max % of equity in one stock
+MAX_POSITION_PCT = _f("MAX_POSITION_PCT", 10)   # max % of equity in one symbol (long or short)
 MAX_OPEN_POSITIONS = _i("MAX_OPEN_POSITIONS", 4)
 MAX_TRADES_PER_DAY = _i("MAX_TRADES_PER_DAY", 20)
 DAILY_LOSS_LIMIT_PCT = _f("DAILY_LOSS_LIMIT_PCT", 2)  # stop for the day after -2%
 FLATTEN_MINUTES_BEFORE_CLOSE = _i("FLATTEN_MINUTES_BEFORE_CLOSE", 10)
+# Gross long + short exposure, so several names can't stack past the per-name cap.
+MAX_GROSS_EXPOSURE_PCT = MAX_POSITION_PCT * MAX_OPEN_POSITIONS
+# FINRA pattern-day-trader equity floor. Under this, a 4th day trade is blocked.
+PDT_MIN_EQUITY = 25_000
 
 # --- Dashboard ----------------------------------------------------------
 DASHBOARD_PORT = _i("DASHBOARD_PORT", 8000)

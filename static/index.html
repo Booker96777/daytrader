@@ -194,18 +194,23 @@ async function refresh() {
   }
   if (s.stats) { $("statsToday").innerHTML = statGrid(s.stats.today); $("statsAll").innerHTML = statGrid(s.stats.all_time); }
   const L = s.limits;
-  $("limits").textContent = `Guardrails: ${L.max_position_pct}% per position · ${L.max_positions} positions · ${L.max_trades} trades/day · stops at -${L.daily_loss_pct}%`;
+  const names = (s.watchlist || []).join(" ");
+  $("limits").textContent = `Guardrails: ${L.max_position_pct}% per position · ${L.max_positions} positions · ${L.max_trades} new opens/day · stops at -${L.daily_loss_pct}% · longs and shorts${names ? " · " + names : ""}`;
 
   const pos = s.positions || [];
+  const qtyText = q => { const n = Math.abs(q); return Number.isInteger(n) ? String(n) : n.toFixed(2); };
   $("positions").className = pos.length ? "scroll" : "empty";
-  $("positions").innerHTML = pos.length ? `<table><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>Now</th><th>Value</th><th>P&amp;L</th></tr>` +
-    pos.map(p => `<tr><td>${p.symbol}</td><td>${p.qty}</td><td>${p.avg_entry.toFixed(2)}</td><td>${p.price.toFixed(2)}</td><td>${usd(p.market_value)}</td>
-      <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl, true)} (${p.unrealized_pnl_pct.toFixed(1)}%)</td></tr>`).join("") + `</table>` : "None open";
+  $("positions").innerHTML = pos.length ? `<table><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Now</th><th>Value</th><th>P&amp;L</th></tr>` +
+    pos.map(p => {
+      const short = p.side === "short" || p.qty < 0;
+      return `<tr><td>${p.symbol}</td><td class="${short ? "down" : "up"}">${short ? "SHORT" : "LONG"}</td><td>${qtyText(p.qty)}</td><td>${p.avg_entry.toFixed(2)}</td><td>${p.price.toFixed(2)}</td><td>${usd(Math.abs(p.market_value))}</td>
+      <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl, true)} (${p.unrealized_pnl_pct.toFixed(1)}%)</td></tr>`;
+    }).join("") + `</table>` : "None open";
 
   const tr = (s.stats && s.stats.trades) || [];
   $("trades").className = tr.length ? "scroll" : "empty";
-  $("trades").innerHTML = tr.length ? `<table><tr><th>Symbol</th><th>Closed</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Held</th><th>P&amp;L</th></tr>` +
-    tr.map(t => `<tr><td>${t.symbol}</td><td>${t.closed}</td><td>${t.qty}</td><td>${t.entry.toFixed(2)}</td><td>${t.exit.toFixed(2)}</td>
+  $("trades").innerHTML = tr.length ? `<table><tr><th>Symbol</th><th>Side</th><th>Closed</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Held</th><th>P&amp;L</th></tr>` +
+    tr.map(t => `<tr><td>${t.symbol}</td><td class="${t.side === "short" ? "down" : ""}">${t.side === "short" ? "SHORT" : "LONG"}</td><td>${t.closed}</td><td>${t.qty}</td><td>${t.entry.toFixed(2)}</td><td>${t.exit.toFixed(2)}</td>
       <td>${Math.round(t.minutes)}m</td><td class="${cls(t.pnl)}">${usd(t.pnl, true)} (${t.pnl_pct.toFixed(1)}%)</td></tr>`).join("") + `</table>` : "No completed trades yet";
 
   drawCurve();
