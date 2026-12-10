@@ -2,40 +2,45 @@
 and uses tools to trade. Run:  python agent.py      (Ctrl+C to stop)"""
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import anthropic
 
 import config
 import market
 from broker import Broker
-from risk import RiskManager, order_intent, signed_qty
+from risk import RiskManager, order_intent, shares_for, signed_qty
 
-_GROSS = config.MAX_OPEN_POSITIONS * config.MAX_POSITION_PCT
+_ET = ZoneInfo("America/New_York")
 
-SYSTEM_PROMPT = f"""You are an intraday trading agent managing a {'LIVE' if config.LIVE else 'PAPER'} US stock account.
+SYSTEM_PROMPT = f"""You are an intraday trading agent managing a {'LIVE' if config.LIVE else 'PAPER'} US stock account. Aggression is {config.AGGRESSION}.
 
-Each cycle you wake up with a snapshot of every watchlist symbol, decide, and act. Then call finish_cycle.
+Each cycle you wake up with a snapshot and a ranked list of signals. Decide, act, and call finish_cycle.
+
+The default is to take the trade. A flat day is a loss. Take the highest-scoring signal in a symbol you are not already in, long or short, unless a hard risk rule would block it. Near signals are partial setups: take them at the smaller size, do not skip them. After an exit, re-enter on the next pass. Only decline when every signal violates a risk rule or the book and the trade cap are full. If you open nothing, finish_cycle must include declined with the specific reason.
 
 How you trade:
 - Day trades only, long or short. Everything is closed automatically {config.FLATTEN_MINUTES_BEFORE_CLOSE} minutes before the bell, including shorts.
 - Only these symbols: {", ".join(config.WATCHLIST)}. The snapshot already covers all of them. Call get_bars only for a name you are about to trade.
 - Long: buy to open, sell to close. Short: sell to open, buy to cover. Never flip a position in one order; close it, then open the other side next cycle.
-- Trade only when one of the setups below is actually there, in either direction. A down day is when you look for shorts, not a reason to sit out. If none of the setups is there, do nothing.
-- Every new position needs a stop and a target on the order. The stop is submitted as a resting broker stop: below entry for a long, above entry for a short. Size it so the loss at the stop fits in the remaining daily loss room. Do not send a second order just because price touched that stop.
-- You may exit early at the target or if the setup invalidates. A manual exit cancels the resting stop first.
-- Cut losers fast, let winners run a little. Don't average down or add to a loser.
-- Hard limits apply to longs and shorts the same way and are enforced in code: max {config.MAX_POSITION_PCT:g}% of equity per position, max {config.MAX_OPEN_POSITIONS} positions, gross exposure max {_GROSS:g}% of equity, max {config.MAX_TRADES_PER_DAY} new opens per day, done for the day at -{config.DAILY_LOSS_LIMIT_PCT:g}%. Shorts also have to be easy to borrow on a margin account. If an order is blocked, read why and adjust.
+- Every new position needs a stop and a target on the order. Use the stop and target from the signal. The stop is submitted as a resting broker stop: below entry for a long, above entry for a short. Do not send a second order just because price touched that stop.
+- You may exit early at the target. A manual exit cancels the resting stop first. Then look for the next entry. Don't average down.
+- Hard limits apply to longs and shorts the same way and are enforced in code: max {config.MAX_POSITION_PCT:g}% of equity per position, max {config.MAX_OPEN_POSITIONS} positions, gross exposure max {config.MAX_GROSS_EXPOSURE_PCT:g}% of equity (margin buying power counts when the account has it), max {config.MAX_TRADES_PER_DAY} new opens per day, done for the day at -{config.DAILY_LOSS_LIMIT_PCT:g}%. Shorts also have to be easy to borrow on a margin account. If an order is blocked, read why, try the next signal, and say so.
 
-Setups. The opening range (OR) is the high and low from 9:30–10:00 ET. VWAP is the session volume-weighted average, already in the snapshot. R is the distance from entry to stop. Prior-day high and low are labeled "yday".
+Setups, loose enough that a near-miss still counts at smaller size. The opening range is the first {config.OPENING_RANGE_MINUTES} minutes after 9:30 ET. VWAP and the signal list are already computed. R is the distance from entry to stop.
 
-1. Opening-range breakout (long) or breakdown (short). Only after the range is complete. Enter when price breaks the OR high and holds above it (long), or breaks the OR low and holds below it (short), ideally with rel volume above 1. Stop: back inside the range, just beyond the broken level. Target: 1.5R to 2R, or one range-height past the break.
-2. Breakout or breakdown continuation. Price has already cleared the OR or the prior-day high/low, pulled back to that level, and held (broken resistance acting as support, or broken support as resistance). Enter when it resumes in the break direction. Stop: back through the level. Target: 1.5R to 2R.
-3. Failed-breakout reversal. Price pokes through a level (OR or session/prior-day high or low) and comes back inside. A failed break above is a short; a failed break below is a long. Enter on the failure back through the level. Stop: beyond the poke extreme. Target: the other side of the range, or 1.5R.
-4. VWAP reclaim (long) or rejection (short). Reclaim: price was below VWAP, crosses above, and holds on a pullback. Rejection: price was above VWAP, loses it, and stays below. Enter on that hold. Stop: back through VWAP. Target: the session extreme in that direction, or 1.5R to 2R.
-5. Mean reversion from an extended move. Only when extension is about 2 or more (price is at least two average bars away from VWAP) and the last closes stall instead of making new extremes. Short the extension above VWAP, or long the extension below. Stop: beyond the extension extreme. Target: VWAP. Skip this when the last closes are still pushing with the trend.
+1. Opening-range breakout (long) or breakdown (short). Once the range is complete, a print through the high or the low is enough. A print that only tags the level is a near signal. Stop: just back through the level. Target: 1.5R.
+2. Breakout or breakdown continuation. Price has cleared the opening range, tagged back to the level, and the last bar resumes. Stop: back through the level. Target: 1.5R.
+3. Failed-breakout reversal. A poke through the range that comes back in. Short the failed break above, buy the failed break below. Stop: beyond the poke. Target: 1.5R.
+4. VWAP reclaim (long) or rejection (short). A cross of VWAP, or a near tag that is moving the right way. Stop: back through VWAP. Target: 1.5R.
+5. Mean reversion from an extended move. Price a full extension away from VWAP, or a near extension on this profile. Fade back toward VWAP. Stop: beyond the extreme. Target: VWAP.
+6. Momentum. On 1-minute bars, a break of the prior N-bar high (long) or low (short), or a near tag of that level. Stop: just beyond the broken level. Target: 1.5R.
+7. EMA 9/20 crossover with price on that side of VWAP. A fresh cross is a full signal; an EMA9 pressing into EMA20 is a near signal. Stop: beyond EMA20. Target: 1.5R.
+8. Pullback to EMA9 in trend. Uptrend (EMA9 above EMA20, price above VWAP) dipping into EMA9 is a long. The mirror is a short. Stop: beyond the pullback extreme. Target: 1.5R.
+9. Gap-and-go or gap-fade in the open. A gap that holds is go, in the gap direction. A gap that loses the open is fade, back toward the prior close. Stop: other side of the open (go) or beyond the opening extreme (fade). Target: 1.5R.
 
-Keep reasoning short and concrete: what you see across the list, which setup if any, the stop and target, and why."""
+Keep reasoning short. Name the signal, the size, and the order. If you decline, say which risk rule."""
 
 TOOLS = [
     {"name": "get_account", "description": "Equity, cash, buying power, today's P&L, and whether shorting is enabled.",
@@ -64,10 +69,11 @@ TOOLS = [
          "target": {"type": "number", "description": "Target price. Above entry for longs, below entry for shorts."},
          "reason": {"type": "string", "description": "Setup name, why it qualifies, stop and target"}},
          "required": ["symbol", "qty", "side", "reason"]}},
-    {"name": "finish_cycle", "description": "End this cycle. Notes carry over to your next cycle.",
+    {"name": "finish_cycle", "description": "End this cycle. If you opened nothing, declined is required: the risk rule that blocked every signal.",
      "input_schema": {"type": "object", "properties": {
          "summary": {"type": "string", "description": "One or two sentences on what you did"},
-         "notes": {"type": "string", "description": "Open plans: symbol, long/short, stop, target, setups to watch"}},
+         "notes": {"type": "string", "description": "Open plans: symbol, long/short, stop, target, setups to watch"},
+         "declined": {"type": "string", "description": "Why you opened nothing. Leave empty when you did trade."}},
          "required": ["summary", "notes"]}},
 ]
 
@@ -96,6 +102,8 @@ class Trader:
         self.risk = RiskManager()
         self.notes = "No open plans yet."
         self.recent = []  # last few cycle summaries
+        self._opened_this_cycle = False
+        self._last_decline = ""
 
     # ---- tool dispatch --------------------------------------------------
     def run_tool(self, name, args):
@@ -155,6 +163,7 @@ class Trader:
             return {"error": str(e)}
         if intent == "open":
             self.risk.record_trade()
+            self._opened_this_cycle = True
         log("trade", symbol=symbol, qty=qty, side=side, price=price, stop=stop, target=target,
             intent=intent, reason=args.get("reason", ""), **result)
         return {"submitted": True, "approx_price": price, "intent": intent, **result}
@@ -190,11 +199,16 @@ class Trader:
         except Exception as e:
             log("error", error=f"{symbol} is open without a stop: {e}")
 
-    def _context(self):
+    def _context(self, account):
         """One batched pass over the watchlist. Failures are reported, not fatal."""
+        signals = []
         try:
             rows = self.broker.watchlist_snapshot(config.WATCHLIST)
             snap = market.format_snapshot(rows)
+            signals = market.rank_signals(rows)
+            for sig in signals:
+                factor = sig["size_factor"]
+                sig["qty"] = shares_for(sig["entry"], sig["stop"], account, factor)
         except Exception as e:
             log("error", error=f"snapshot failed: {e}")
             snap = f"(snapshot failed: {e})"
@@ -207,7 +221,57 @@ class Trader:
             stops = "\n".join(f"- {sym} stop {px:g}" for sym, px in sorted(self.risk.stops.items()))
         else:
             stops = "(none recorded this session; a broker stop from before a restart may still be resting)"
-        return snap, news, stops
+        return snap, news, stops, signals
+
+    def _clock_et(self, clock):
+        raw = clock.get("_now_dt")
+        if raw is None:
+            raw = datetime.fromisoformat(clock["now"])
+        if raw.tzinfo is None:
+            raw = raw.replace(tzinfo=timezone.utc)
+        return raw.astimezone(_ET)
+
+    def _flat(self):
+        return not any(abs(signed_qty(p)) > 0 for p in self.broker.positions())
+
+    def _maybe_fallback(self, clock, signals):
+        """Force a reduced entry if nothing is on by 10:30, and re-enter when flat on high."""
+        if not config.FALLBACK or self._opened_this_cycle:
+            return
+        if self._clock_et(clock).time() < config.FALLBACK_TIME:
+            return
+        flat = self._flat()
+        first = self.risk.trades_today == 0 and flat
+        reenter = config.REENTER_WHEN_FLAT and flat and self.risk.trades_today > 0
+        if not (first or reenter):
+            return
+        self._take_best(signals, reduced=first)
+
+    def _take_best(self, signals, reduced):
+        held = {p["symbol"] for p in self.broker.positions() if abs(signed_qty(p)) > 0}
+        tried = set()
+        for sig in sorted(signals, key=lambda s: s["score"], reverse=True):
+            if sig["symbol"] in held or sig["symbol"] in tried:
+                continue
+            tried.add(sig["symbol"])
+            factor = sig["size_factor"]
+            if reduced:
+                factor = min(factor, config.FALLBACK_SIZE_FACTOR)
+            acct = self.broker.account()
+            qty = shares_for(sig["entry"], sig["stop"], acct, factor)
+            if qty < 1:
+                continue
+            side = "buy" if sig["side"] == "long" else "sell"
+            result = self.place_order({
+                "symbol": sig["symbol"], "qty": qty, "side": side,
+                "stop": sig["stop"], "target": sig["target"],
+                "reason": f"fallback {sig['setup']} ({sig['quality']}): {sig['why']}",
+            })
+            if result.get("submitted"):
+                log("fallback", symbol=sig["symbol"], side=side, qty=qty, setup=sig["setup"],
+                    quality=sig["quality"])
+                return
+        log("declined", why="fallback found no order that passed risk")
 
     # ---- one agent cycle ------------------------------------------------
     def cycle(self, clock):
@@ -219,21 +283,36 @@ class Trader:
                 log("flatten", why="daily loss limit")
             return
 
-        snap, news, stops = self._context()
+        self._opened_this_cycle = False
+        self._last_decline = ""
+        snap, news, stops, signals = self._context(acct)
         history = "\n".join(f"- {s}" for s in self.recent[-5:]) or "- (first cycle today)"
+        ranked = market.format_signals(signals[:12])
         user_msg = (
             f"Time: {clock['now']}. Market closes {clock['next_close']}.\n"
             f"New opens today: {self.risk.trades_today}/{config.MAX_TRADES_PER_DAY}.\n"
             f"Your recent cycles:\n{history}\n\nYour notes from last cycle:\n{self.notes}\n\n"
             f"Stops recorded this session:\n{stops}\n\n"
             f"Watchlist snapshot (all {len(config.WATCHLIST)} symbols, one batched pull):\n{snap}\n\n"
+            f"Ranked signals, best first. Take the top one you are not already in:\n{ranked}\n\n"
             f"Headlines:\n{news}\n\n"
-            "Look at every symbol above and decide what to do."
+            "Default is yes. Place the order, or decline with the risk rule that blocks every signal."
         )
         messages = [{"role": "user", "content": user_msg}]
         log("cycle_start", equity=acct["equity"], day_pnl=round(acct["day_pnl"], 2),
-            symbols=len(config.WATCHLIST))
+            symbols=len(config.WATCHLIST), signals=len(signals))
 
+        try:
+            self._converse(clock, messages)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            log("error", error=str(e))
+        if not self._opened_this_cycle:
+            log("declined", why=self._last_decline or "no reason given")
+        self._maybe_fallback(clock, signals)
+
+    def _converse(self, clock, messages):
         for _ in range(config.MAX_TOOL_STEPS):
             resp = self.client.messages.create(model=config.MODEL, max_tokens=2000,
                                                system=SYSTEM_PROMPT, tools=TOOLS, messages=messages)
@@ -245,8 +324,10 @@ class Trader:
                 elif block.type == "tool_use":
                     if block.name == "finish_cycle":
                         self.notes = block.input.get("notes", self.notes)
+                        self._last_decline = (block.input.get("declined") or "").strip()
                         self.recent.append(f"{clock['now'][11:16]} {block.input.get('summary', '')}")
-                        log("summary", summary=block.input.get("summary", ""), notes=self.notes)
+                        log("summary", summary=block.input.get("summary", ""), notes=self.notes,
+                            declined=self._last_decline)
                         out, done = {"ok": True}, True
                     else:
                         try:
@@ -281,7 +362,8 @@ class Trader:
         return config.CYCLE_MINUTES * 60
 
     def run(self):
-        log("start", mode="LIVE" if config.LIVE else "PAPER", model=config.MODEL, watchlist=config.WATCHLIST)
+        log("start", mode="LIVE" if config.LIVE else "PAPER", model=config.MODEL,
+            aggression=config.AGGRESSION, watchlist=config.WATCHLIST)
         while True:
             try:
                 delay = self.step(self.broker.clock())

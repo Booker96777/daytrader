@@ -47,8 +47,8 @@
   .ev .t { color: var(--dim); font: 12px var(--mono); }
   .ev .tag { font: 600 10px var(--mono); padding-top: 2px; }
   .ev .body { white-space: pre-wrap; word-break: break-word; }
-  .tag.trade { color: var(--green); } .tag.blocked, .tag.halted, .tag.error { color: var(--red); }
-  .tag.summary { color: var(--blue); } .tag.flatten { color: var(--amber); } .tag.thought, .tag.start { color: var(--dim); }
+  .tag.trade, .tag.fallback { color: var(--green); } .tag.blocked, .tag.halted, .tag.error { color: var(--red); }
+  .tag.summary { color: var(--blue); } .tag.flatten, .tag.declined { color: var(--amber); } .tag.thought, .tag.start { color: var(--dim); }
   .limits { color: var(--dim); font-size: 12px; margin-top: 12px; }
   #err { display: none; margin: 12px 16px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 8px; color: var(--red); font-size: 13px; }
   #feed { max-height: 520px; overflow-y: auto; }
@@ -168,7 +168,9 @@ $("curve").addEventListener("mouseleave", () => { $("tip").style.display = "none
 function bodyFor(e) {
   if (e.type === "trade") return `${e.side.toUpperCase()} ${e.qty} ${e.symbol} @ ~${usd(e.price)} — ${e.reason}`;
   if (e.type === "blocked") return `${e.side} ${e.qty} ${e.symbol} blocked: ${e.why}`;
-  if (e.type === "summary") return e.summary + (e.notes ? `\nPlan: ${e.notes}` : "");
+  if (e.type === "summary") return e.summary + (e.notes ? `\nPlan: ${e.notes}` : "") + (e.declined ? `\nDeclined: ${e.declined}` : "");
+  if (e.type === "declined") return e.why || "";
+  if (e.type === "fallback") return `FALLBACK ${String(e.side).toUpperCase()} ${e.qty} ${e.symbol} (${e.setup}, ${e.quality})`;
   if (e.type === "start") return `Agent started (${e.mode}, ${e.model})`;
   return e.text || e.why || e.error || "";
 }
@@ -195,7 +197,8 @@ async function refresh() {
   if (s.stats) { $("statsToday").innerHTML = statGrid(s.stats.today); $("statsAll").innerHTML = statGrid(s.stats.all_time); }
   const L = s.limits;
   const names = (s.watchlist || []).join(" ");
-  $("limits").textContent = `Guardrails: ${L.max_position_pct}% per position · ${L.max_positions} positions · ${L.max_trades} new opens/day · stops at -${L.daily_loss_pct}% · longs and shorts${names ? " · " + names : ""}`;
+  const gross = L.gross_pct != null ? ` · ${L.gross_pct}% gross` : "";
+  $("limits").textContent = `Guardrails: ${L.max_position_pct}% per position · ${L.max_positions} positions${gross} · ${L.max_trades} new opens/day · stops at -${L.daily_loss_pct}% · ${(s.aggression || "").toUpperCase()} · longs and shorts${names ? " · " + names : ""}`;
 
   const pos = s.positions || [];
   const qtyText = q => { const n = Math.abs(q); return Number.isInteger(n) ? String(n) : n.toFixed(2); };

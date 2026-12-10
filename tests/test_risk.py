@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from risk import RiskManager, order_intent, position_notional, signed_qty
+from risk import RiskManager, order_intent, position_notional, shares_for, signed_qty
 
 ETB = {"shortable": True, "easy_to_borrow": True, "marginable": True, "tradable": True}
 
@@ -37,6 +37,7 @@ class RiskTests(unittest.TestCase):
             patch("config.MAX_OPEN_POSITIONS", 4),
             patch("config.MAX_TRADES_PER_DAY", 20),
             patch("config.DAILY_LOSS_LIMIT_PCT", 2),
+            patch("config.MAX_GROSS_EXPOSURE_PCT", 40),
             patch("config.PDT_MIN_EQUITY", 25_000),
         ]
         for p in self.patches:
@@ -104,6 +105,22 @@ class RiskTests(unittest.TestCase):
     def test_buying_power_blocks_a_short(self):
         self.assertEqual(self.order("SPY", 10, "sell", 100, stop=101, buying_power=500),
                          "Not enough buying power.")
+
+    def test_margin_buying_power_is_used_when_the_account_allows(self):
+        # 50 shares at $100 is $5,000. Cash buying power is only $1,000; day-trade BP covers it.
+        self.assertIsNone(self.order(
+            "SPY", 50, "buy", 100, stop=99, buying_power=1000,
+            daytrading_buying_power=20000, multiplier=4))
+        self.assertEqual(self.order(
+            "SPY", 50, "buy", 100, stop=99, buying_power=1000,
+            daytrading_buying_power=20000, multiplier=1), "Not enough buying power.")
+
+    def test_shares_for_shrinks_to_the_stop_and_the_size_factor(self):
+        acct = account()
+        self.assertEqual(shares_for(100, 99, acct, 1), 100)       # 10% of 100k, risk fits
+        self.assertEqual(shares_for(100, 99, acct, 0.5), 50)      # half size
+        self.assertEqual(shares_for(100, 50, acct, 1), 40)        # $50 of risk, $2,000 room
+        self.assertEqual(shares_for(100, 100, acct, 1), 0)
 
     def test_max_positions_counts_shorts(self):
         # Four open shorts fill the book. Adding to one of them is still allowed.

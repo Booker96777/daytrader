@@ -70,6 +70,7 @@ class Broker:
                 "day_pnl_pct": (equity - last) / last * 100 if last else 0.0,
                 "shorting_enabled": bool(getattr(a, "shorting_enabled", False)),
                 "multiplier": multiplier,
+                "daytrading_buying_power": float(getattr(a, "daytrading_buying_power", 0) or 0),
                 "pattern_day_trader": bool(getattr(a, "pattern_day_trader", False)),
                 "daytrade_count": int(getattr(a, "daytrade_count", 0) or 0),
                 "trading_blocked": bool(getattr(a, "trading_blocked", False)),
@@ -129,11 +130,11 @@ class Broker:
             out[s] = {"symbol": s, "bid": bid, "ask": ask}
         return out
 
-    def _fetch_bars(self, symbols, minutes):
+    def _fetch_bars(self, symbols, minutes, days=6):
         symbols = [symbols.upper()] if isinstance(symbols, str) else [s.upper() for s in symbols]
         if not symbols:
             return {}
-        start = datetime.now(timezone.utc) - timedelta(days=6)
+        start = datetime.now(timezone.utc) - timedelta(days=days)
         req = StockBarsRequest(symbol_or_symbols=symbols,
                                timeframe=TimeFrame(minutes, TimeFrameUnit.Minute),
                                start=start, feed=DataFeed.IEX)
@@ -156,17 +157,22 @@ class Broker:
                 "l": float(b.low), "c": float(b.close), "v": int(b.volume)}
 
     def watchlist_snapshot(self, symbols, now=None):
-        """VWAP, opening range, and quotes for every symbol, in two data requests."""
+        """VWAP, opening range, 1-minute setup scores, and quotes. Two data requests."""
         symbols = [s.upper() for s in symbols]
-        raw = self._fetch_bars(symbols, minutes=5)
+        # Two sessions of 1-minute bars covers the prior close (gap) and today's open.
+        # Monday reaches back to Friday. One multi-symbol request, paginated by the client.
+        raw = self._fetch_bars(symbols, minutes=1, days=4)
         qs = self.quotes(symbols)
+        when = now or datetime.now(timezone.utc)
         rows = []
         for s in symbols:
-            # A full session is ~78 five-minute bars; keep two days so the open is included.
-            bars = [self._level_bar(b) for b in raw.get(s, [])[-300:]]
-            info = market.summarize(bars, qs.get(s), now=now)
+            bars = [self._level_bar(b) for b in raw.get(s, [])]
+            info = market.summarize(bars, qs.get(s), now=when,
+                                    opening_range_minutes=config.OPENING_RANGE_MINUTES)
             info["symbol"] = s
             info["shortable"] = self._easy_to_short(s)
+            info["signals"] = market.signals_for(
+                s, bars, info, config.SIGNALS, now=when)
             rows.append(info)
         return rows
 

@@ -29,6 +29,9 @@ class MarketTests(unittest.TestCase):
         ]
         high, low = opening_range(bars)
         self.assertEqual((high, low), (12, 8))
+        # A 5-minute range keeps only the 9:30 bar.
+        high5, low5 = opening_range(bars, minutes=5)
+        self.assertEqual((high5, low5), (11, 9))
 
     def test_session_ignores_prior_day_and_premarket(self):
         bars = [

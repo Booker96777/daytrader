@@ -33,6 +33,41 @@ def position_notional(pos):
     return abs(signed_qty(pos)) * float(pos.get("price") or 0)
 
 
+def usable_buying_power(account):
+    """Cash buying power, or the larger day-trade buying power when the account is margin."""
+    cash_bp = float(account.get("buying_power") or 0)
+    try:
+        multiplier = float(account.get("multiplier") or 1)
+    except (TypeError, ValueError):
+        multiplier = 1
+    if multiplier < 2:
+        return cash_bp
+    day_bp = float(account.get("daytrading_buying_power") or 0)
+    return max(cash_bp, day_bp)
+
+
+def shares_for(price, stop, account, size_factor=1.0):
+    """Whole shares that fit the name cap, buying power, and what's left of the daily loss room."""
+    try:
+        price = float(price)
+        stop = float(stop)
+        factor = float(size_factor)
+    except (TypeError, ValueError):
+        return 0
+    if price <= 0 or factor <= 0:
+        return 0
+    notional = float(account.get("equity") or 0) * config.MAX_POSITION_PCT / 100 * factor
+    qty = int(notional // price)
+    qty = min(qty, int(usable_buying_power(account) // price))
+    risk_per_share = abs(price - stop)
+    if risk_per_share <= 0:
+        return 0
+    start = float(account.get("equity") or 0) - float(account.get("day_pnl") or 0)
+    room = start * config.DAILY_LOSS_LIMIT_PCT / 100 + float(account.get("day_pnl") or 0)
+    qty = min(qty, int(max(room, 0) // risk_per_share))
+    return max(qty, 0)
+
+
 def order_intent(side, held, qty):
     """'open' (new risk), 'close' (reduce risk), or 'flip' (cross through flat)."""
     qty = float(qty)
@@ -124,16 +159,14 @@ class RiskManager:
             room = int((cap - existing) // price) if price else 0
             return (f"Position would be ${new_value:,.0f}, over the {config.MAX_POSITION_PCT:g}% "
                     f"cap of ${cap:,.0f}. Max additional shares: {max(room, 0)}.")
-        if qty * price > float(account.get("buying_power") or 0) + 1e-6:
+        if qty * price > usable_buying_power(account) + 1e-6:
             return "Not enough buying power."
 
         gross = sum(position_notional(p) for p in positions) + qty * price
-        gross_pct = config.MAX_POSITION_PCT * config.MAX_OPEN_POSITIONS
-        gross_cap = account["equity"] * gross_pct / 100
+        gross_cap = account["equity"] * config.MAX_GROSS_EXPOSURE_PCT / 100
         if gross > gross_cap + 1e-6:
-            return (f"Gross exposure would be ${gross:,.0f}, over the ${gross_cap:,.0f} "
-                    f"portfolio cap ({config.MAX_OPEN_POSITIONS} positions × "
-                    f"{config.MAX_POSITION_PCT:g}% of equity).")
+            return (f"Gross exposure would be ${gross:,.0f}, over the "
+                    f"{config.MAX_GROSS_EXPOSURE_PCT:g}% cap of ${gross_cap:,.0f}.")
         return self._check_stop(side, price, qty, stop, account)
 
     def _pdt_block(self, account):

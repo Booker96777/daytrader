@@ -50,8 +50,9 @@ def index():
 @protected
 def state():
     out = {"mode": "LIVE" if config.LIVE else "PAPER", "agent": agent_status,
-           "watchlist": config.WATCHLIST, "limits": {
+           "watchlist": config.WATCHLIST, "aggression": config.AGGRESSION, "limits": {
         "max_position_pct": config.MAX_POSITION_PCT, "max_positions": config.MAX_OPEN_POSITIONS,
+        "gross_pct": config.MAX_GROSS_EXPOSURE_PCT,
         "max_trades": config.MAX_TRADES_PER_DAY, "daily_loss_pct": config.DAILY_LOSS_LIMIT_PCT}}
     try:
         clock = broker.clock()
@@ -64,7 +65,8 @@ def state():
     except Exception as e:
         out["error"] = str(e)
     out["events"] = [e for e in read_log() if e["type"] in
-                     ("thought", "trade", "blocked", "summary", "halted", "flatten", "error", "start")][-60:]
+                     ("thought", "trade", "blocked", "summary", "halted", "flatten",
+                      "error", "start", "declined", "fallback")][-60:]
     return jsonify(out)
 
 

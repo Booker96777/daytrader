@@ -1,9 +1,9 @@
 # Agentic Daytrader
 
-Claude trades a paper stock account on its own. Every 5 minutes during market hours it
-scans the whole watchlist in one batched pull (quotes, VWAP, opening range), reads headlines,
-and can buy, sell, short, or cover. A password-protected dashboard shows your paper balance,
-trade stats and the agent's thinking, and you can open it from your phone anywhere.
+Claude trades a paper stock account on its own. On the default (aggressive) setting it wakes
+every minute during market hours, scores the whole watchlist in one batched pull, and is told
+to take the trade. It can buy, sell, short, or cover. A password-protected dashboard shows
+your paper balance, trade stats and the agent's thinking, and you can open it from your phone.
 
 ## Files
 
@@ -79,62 +79,92 @@ account. The agent feed resets if the server restarts.
 
 ## What it trades
 
-Each cycle scores every name on the watchlist from one bars request and one quotes request,
-instead of asking the model to pull candles symbol by symbol. Whether a name can be shorted
-is looked up once and cached. The default list is liquid large-cap and index names:
+Each cycle scores every name from one 1-minute bars request and one quotes request.
+Shortability is looked up once and cached. The default list (aggression `high` or `normal`) is:
 
-`SPY, QQQ, IWM, AAPL, NVDA, MSFT, TSLA, AMD`
+`SPY, QQQ, IWM, AAPL, NVDA, MSFT, TSLA, AMD, META, AMZN, GOOGL, NFLX, COIN, PLTR, SMCI, MARA, SOXL, TQQQ, ARM, AVGO`
 
-Set `WATCHLIST` to a comma-separated list to override it (for example `WATCHLIST=SPY,QQQ`).
-A long list costs more tokens per cycle because the whole snapshot is pasted into the prompt.
-The model may still request candles for a single name it is about to trade.
+`AGGRESSION=low` goes back to `SPY, QQQ, IWM, AAPL, NVDA, MSFT, TSLA, AMD` and the old tight limits.
+Set `WATCHLIST` to override either list. The model sees a short snapshot plus the top ranked
+signals, not a candle dump, and may still pull bars for a name it is about to trade.
 
-Longs and shorts use the same setups. A short is a sell while flat (or already short); a
-cover is a buy against an open short. The agent will not flip a long into a short in one order.
+Longs and shorts use the same setups. A near-miss is a real signal at half size, not a skip.
+A short is a sell while flat (or already short); a cover is a buy against an open short.
+The agent will not flip a long into a short in one order.
 
-Setups it is allowed to take, in either direction:
+The model is told that a flat day is a loss and that the default is to take the top signal.
+If it opens nothing, it has to say why, and that reason is logged as `declined`. On `high`
+and `normal`, if nothing has been opened by 10:30 ET and the book is flat, the code itself
+takes the best signal that passes risk, at half size. On `high`, after an exit it keeps
+doing that whenever the book is flat again, until the daily trade cap.
 
-- **Opening-range breakout / breakdown.** After 10:00 ET, enter through the 9:30–10:00 high (long) or low (short). Stop just back inside the range. Target 1.5R to 2R.
-- **Continuation.** After a break of the opening range or the prior day's high/low, enter the first pullback that holds the level. Stop back through the level. Target 1.5R to 2R.
-- **Failed-breakout reversal.** Price pokes through a level and comes back in. Short the failed break above, or buy the failed break below. Stop beyond the poke. Target the other side of the range, or 1.5R.
-- **VWAP reclaim / rejection.** Buy a hold back above VWAP, or short a hold back below it. Stop through VWAP. Target the session extreme, or 1.5R to 2R.
-- **Mean reversion.** Only when price is about two or more average bars away from VWAP and the move is stalling. Fade back toward VWAP. Stop beyond the extreme. Target VWAP. It is told to skip this on a clean trend.
+Setups, in either direction. The opening range is the first 5 minutes on `high` (15 on
+`normal`, 30 on `low`), set with `OPENING_RANGE_MINUTES`. R is the distance from entry to stop.
 
-R is the distance from entry to the stop. VWAP is computed from session candles as
-(high + low + close) / 3, weighted by volume. It uses Alpaca's IEX feed, so it can sit
+- **Opening-range breakout / breakdown.** Through the range high or low. A tag of the level is a near signal. Stop just back through the level. Target 1.5R.
+- **Continuation.** A break, a tag back to the level, and the last bar resuming. Stop back through the level.
+- **Failed-breakout reversal.** A poke that comes back inside. Stop beyond the poke.
+- **VWAP reclaim / rejection.** A cross of VWAP, or a near tag moving the right way. Stop through VWAP.
+- **Mean reversion.** An extension away from VWAP (about 1 average bar on `high`, 2 on `low`). Target VWAP.
+- **Momentum.** Break of the prior N 1-minute bars' high or low (N is 5 on `high`, 15 on `low`). Stop just beyond that level.
+- **EMA 9/20 cross.** Cross with price on that side of VWAP. An EMA9 pressing into EMA20 is a near signal. Stop beyond EMA20.
+- **Pullback to EMA9.** Dip into EMA9 while the fast average is still on the trend side of EMA20 and VWAP.
+- **Gap-and-go / gap-fade.** In the open, a gap that holds is go; a gap that loses the open is fade back toward the prior close.
+
+VWAP is (high + low + close) / 3, weighted by volume, on Alpaca's IEX feed, so it can sit
 a little off a full-market VWAP.
 
-## Guardrails (defaults; change by adding variables)
+## Aggression
+
+`AGGRESSION` is `low`, `normal`, or `high` (default `high`). An explicit limit variable
+overrides the profile.
+
+| | low | normal | high (default) |
+|---|---|---|---|
+| Per name | 10% | 15% | 25% |
+| Positions | 4 | 6 | 8 |
+| Gross exposure | 40% | 80% | 150% |
+| New opens / day | 20 | 25 | 30 |
+| Daily loss halt | 2% | 3% | 5% |
+| Cycle | 5 min | 2 min | 1 min |
+| Opening range | 30 min | 15 min | 5 min |
+| Near-miss signals | off | on, half size | on, half size |
+| 10:30 fallback | off | one reduced entry if still flat | same, and re-enter whenever flat again |
+
+## Guardrails
 
 - Paper only unless `LIVE_TRADING=yes-i-understand-the-risk`
 - Watchlist symbols only, whole shares, long or short
-- Max 10% of equity per position, 4 positions, 40% gross exposure (longs and shorts counted by absolute value)
-- 20 new opens a day. Closing a long or covering a short is still allowed after that, so a position is never stuck open because the counter ran out
-- Every new long or short must include a stop on the correct side of the price (below for longs, above for shorts). The loss if that stop fills has to fit in what's left of the daily loss budget. The stop is sent to Alpaca as a resting order, not just a note
-- Down 2% on the day → closes everything (covers shorts too) and stops until tomorrow
-- Closes everything 10 minutes before the bell (no overnight holds)
-- Shorts only when the Alpaca account has shorting enabled and margin buying power (multiplier of at least 2), and the symbol is shortable, marginable, and easy to borrow. Hard-to-borrow names are blocked
-- Under $25,000 equity, a new day trade is blocked once the account is flagged pattern-day-trader or already has 3 day trades in the window. Closing an existing position is still allowed
+- Gross exposure counts longs and shorts by absolute value. On a margin account the order can use day-trade buying power; a cash account cannot
+- Closing a long or covering a short is still allowed after the open cap
+- Every new long or short needs a stop on the correct side of the price. The loss if it fills has to fit in the remaining daily loss budget. The stop is a resting Alpaca order
+- The daily loss halt closes everything, shorts included, and stops until tomorrow
+- Closes everything 10 minutes before the bell
+- Shorts only when the account can short (margin multiplier at least 2) and the symbol is shortable, marginable, and easy to borrow
+- Under $25,000, a new day trade is blocked once the account is flagged pattern-day-trader or already has 3 day trades. A paper account over $25,000 is not blocked by that rule. Closing is still allowed
 
-Other settings: `WATCHLIST`, `CYCLE_MINUTES`, `CLAUDE_MODEL`, `MAX_POSITION_PCT`,
-`MAX_OPEN_POSITIONS`, `MAX_TRADES_PER_DAY`, `DAILY_LOSS_LIMIT_PCT`.
+Other settings: `WATCHLIST`, `CYCLE_MINUTES`, `OPENING_RANGE_MINUTES`, `FALLBACK_TIME`,
+`CLAUDE_MODEL`, `MAX_POSITION_PCT`, `MAX_OPEN_POSITIONS`, `MAX_GROSS_EXPOSURE_PCT`,
+`MAX_TRADES_PER_DAY`, `DAILY_LOSS_LIMIT_PCT`.
 
 ## Railway
 
 No new required variable. Keys, `DASHBOARD_PASSWORD`, and `LIVE_TRADING` stay as they are.
-Leave `LIVE_TRADING` unset (or anything other than `yes-i-understand-the-risk`) to stay on paper.
+Leave `LIVE_TRADING` unset to stay on paper. Do not set `AGGRESSION` if you want the new
+aggressive defaults: unset means `high`.
 
-`WATCHLIST` is optional. If the service already has it set, that value wins over the new
-default — edit or delete it in the service variables to scan `SPY, QQQ, IWM, AAPL, NVDA, MSFT, TSLA, AMD`.
-If it is unset, the next deploy uses that default on its own. Nothing else has to be changed
-for shorts; the paper account has to actually allow them (Alpaca paper margin accounts usually do).
-If a short comes back blocked, the agent feed shows the reason.
+If the service already has `WATCHLIST` or `CYCLE_MINUTES`, those override the new defaults.
+Delete `WATCHLIST` to scan the 20 names, and delete `CYCLE_MINUTES` (or set it to `1`) for
+a one-minute cycle. Set `AGGRESSION=low` to put the old conservative book back without a deploy.
+
+Shorts still need the Alpaca paper account to allow them. A blocked order, a decline, and a
+fallback entry all show in the agent feed.
 
 ## Costs
 
-~78 agent cycles a day at 5 minutes, each a few Claude calls. Check usage in the Anthropic
-console after day one. To cut it: `CYCLE_MINUTES=15` or `CLAUDE_MODEL=claude-haiku-5-5`.
-Set a monthly spend limit in the Anthropic console so there are no surprises.
+A 1-minute cycle is about 390 model calls a day, and the prompt now includes a ranked signal
+list. Check the Anthropic console after day one and set a monthly spend limit. To cut it:
+`AGGRESSION=low`, `CYCLE_MINUTES=5`, or `CLAUDE_MODEL=claude-haiku-5-5`.
 
 ## Honest notes
 
