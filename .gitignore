@@ -1,4 +1,5 @@
 .env
 __pycache__/
 trader_log.jsonl
+crypto_state.json
 venv/
