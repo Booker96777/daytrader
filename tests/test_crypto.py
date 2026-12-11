@@ -60,6 +60,52 @@ def bar(when, o, h, l, c, v=1000):
     return {"t": when, "o": o, "h": h, "l": l, "c": c, "v": v}
 
 
+class AlpacaBar:
+    """Object shape of alpaca-py's Bar. Production crypto bars are not dicts."""
+
+    def __init__(self, when, o, h, l, c, v):
+        self.symbol = "BTC/USD"
+        self.timestamp = when
+        self.open = o
+        self.high = h
+        self.low = l
+        self.close = c
+        self.volume = v
+        self.trade_count = 1
+        self.vwap = c
+
+
+def crypto_data_broker(bars, bid=10.70, ask=10.72):
+    """Broker with stubbed crypto data. `bars` are returned for BTC/USD only."""
+
+    class Data:
+        def get_crypto_bars(self, req, feed=None):
+            class Bars:
+                data = {"BTC/USD": bars}
+            return Bars()
+
+        def get_crypto_latest_quote(self, req, feed=None):
+            return {"BTC/USD": type("Q", (), {"bid_price": bid, "ask_price": ask})()}
+
+    class Trading:
+        def get_asset(self, _symbol):
+            raise RuntimeError("offline")
+
+    broker = Broker.__new__(Broker)
+    broker.crypto_data = Data()
+    broker.trading = Trading()
+    broker._crypto_assets = {}
+    return broker
+
+
+def breakout_series(factory, volume=0.4):
+    """Five quiet minutes, then a break. Volume stays under 1 so int() would zero it."""
+    start = at(12, 3, 0)
+    bars = [factory(start + timedelta(minutes=i), 10, 10, 9.8, 10, volume) for i in range(5)]
+    bars.append(factory(start + timedelta(minutes=5), 10.4, 10.8, 10.3, 10.7, volume))
+    return bars
+
+
 def at(day, hour, minute):
     return datetime(2026, 12, day, hour, minute, tzinfo=ET)
 
@@ -500,6 +546,33 @@ class LoopTests(unittest.TestCase):
         with patch("config.CRYPTO_ENABLED", False):
             trader.run(sleep=lambda _s: (_ for _ in ()).throw(AssertionError("slept")))
 
+    def test_paper_cycle_buys_when_alpaca_returns_bar_objects(self):
+        bars = breakout_series(AlpacaBar)
+        book = FakeCrypto()
+        book.crypto_watchlist_snapshot = crypto_data_broker(bars).crypto_watchlist_snapshot
+
+        def market_order(symbol, qty, side):
+            book.events.append(("market", symbol, qty, side))
+            book.positions_state.append(crypto_pos(symbol, qty, 10.71))
+            return {"order_id": "1", "status": "filled", "filled_qty": qty}
+
+        book.crypto_market_order = market_order
+        trader = CryptoTrader(book, risk=CryptoRisk(state_path=None))
+        # Near-misses are half size. A zeroed volume fails this gate and must not buy full.
+        params = dict(LOOSE, min_rvol=0.5, min_rvol_near=0.5, momentum_bars=5, rolling_range_bars=30)
+        with patch("config.SIGNALS", params):
+            trader.cycle(at(12, 3, 5))
+        markets = [e for e in book.events if e[0] == "market"]
+        self.assertEqual([e[1] for e in markets], ["BTC/USD"])
+        self.assertEqual(markets[0][3], "buy")
+        self.assertGreater(markets[0][2], 2000)  # full 25% size, not the 0.5 near-miss
+        self.assertGreater(trader.last["signals"], 0)
+        self.assertIn("BTC/USD", trader.risk.plans)
+        stops = [e for e in book.events if e[0] == "stop_limit"]
+        self.assertEqual(len(stops), 1)
+        self.assertEqual(stops[0][1], "BTC/USD")
+        self.assertLess(stops[0][4], stops[0][3])  # sell limit sits under the stop
+
 
 class BrokerCryptoTests(unittest.TestCase):
     def test_order_builders_follow_the_crypto_rules(self):
@@ -554,6 +627,69 @@ class BrokerCryptoTests(unittest.TestCase):
         self.assertEqual(rows[0]["symbol"], "BTC/USD")
         self.assertAlmostEqual(rows[0]["last"], 1.005)  # mid of the crypto quote, not the bar
         self.assertEqual(rows[0]["bid"], 1.0)
+
+    def test_level_bar_reads_objects_dicts_and_keeps_fractional_volume(self):
+        naive = datetime(2026, 12, 12, 8, 0)
+        got = Broker._crypto_level_bar(AlpacaBar(naive, 1, 1.2, 0.8, 1.1, 0.4))
+        self.assertEqual(got["v"], 0.4)
+        self.assertEqual(got["c"], 1.1)
+        self.assertEqual(got["t"], datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc))
+
+        # Equity helper still counts whole shares. Crypto must not share it.
+        shares = Broker._level_bar(AlpacaBar(at(12, 3, 0), 1, 1.2, 0.8, 1.1, 0.4))
+        self.assertEqual(shares["v"], 0)
+
+        level = Broker._crypto_level_bar(bar(at(12, 3, 0), 1, 1.2, 0.8, 1.1, 0.4))
+        self.assertEqual(level["t"], at(12, 3, 0))
+        self.assertEqual(level["v"], 0.4)
+
+        raw = {"t": "2026-12-12T08:00:00Z", "o": "1", "h": "1.2", "l": "0.8", "c": "1.1", "v": "0.4"}
+        got = Broker._crypto_level_bar(raw)
+        self.assertEqual(got["v"], 0.4)
+        self.assertEqual(got["t"], datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc))
+
+        named = {
+            "timestamp": at(12, 3, 0), "open": 1, "high": 1.2, "low": 0.8,
+            "close": 1.1, "volume": 0.4,
+        }
+        got = Broker._crypto_level_bar(named)
+        self.assertEqual(got["o"], 1.0)
+        self.assertEqual(got["v"], 0.4)
+        self.assertEqual(got["t"], at(12, 3, 0))
+
+    def _scored_snapshot(self, bars):
+        # Full setups need rel_volume. int(0.4) == 0 makes that None and blocks them.
+        params = dict(LOOSE, min_rvol=0.5, min_rvol_near=0.5, momentum_bars=5, rolling_range_bars=30)
+        broker = crypto_data_broker(bars)
+        with patch("config.SIGNALS", params):
+            return broker.crypto_watchlist_snapshot(["btcusd"], now=at(12, 3, 5))
+
+    def _assert_fractional_breakout(self, rows):
+        self.assertEqual(rows[0]["symbol"], "BTC/USD")
+        self.assertEqual(rows[0]["rel_volume"], 1.0)
+        self.assertIsNotNone(rows[0]["vwap"])
+        momentum = [s for s in rows[0]["signals"] if s["setup"] == "momentum"]
+        self.assertEqual(len(momentum), 1)
+        self.assertEqual(momentum[0]["quality"], "full")
+        self.assertEqual(momentum[0]["side"], "long")
+        self.assertLess(momentum[0]["stop"], momentum[0]["entry"])
+
+    def test_object_bars_score_a_full_setup(self):
+        bars = breakout_series(AlpacaBar)
+        bars.insert(0, None)  # a blank page slot must not abort the watchlist
+        self._assert_fractional_breakout(self._scored_snapshot(bars))
+
+    def test_dict_bars_score_a_full_setup(self):
+        self._assert_fractional_breakout(self._scored_snapshot(breakout_series(bar)))
+
+    def test_iso_and_naive_bars_stay_on_the_et_session(self):
+        iso = [{"t": "2026-12-12T08:00:00Z", "o": 2, "h": 2.2, "l": 1.8, "c": 2, "v": 0.25}]
+        naive = [AlpacaBar(datetime(2026, 12, 12, 8, 0), 2, 2.2, 1.8, 2, 0.25)]
+        for bars in (iso, naive):
+            rows = crypto_data_broker(bars, bid=2, ask=2.02).crypto_watchlist_snapshot(
+                ["BTC/USD"], now=at(12, 3, 1))
+            self.assertIsNotNone(rows[0]["vwap"])
+            self.assertEqual(rows[0]["rel_volume"], 1.0)
 
     def test_close_cancels_before_retrying_a_locked_qty(self):
         class Trading:

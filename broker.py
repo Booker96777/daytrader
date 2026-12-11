@@ -218,6 +218,40 @@ def position_already_flat(exc):
             or "no position" in text or "40410000" in text)
 
 
+def _crypto_bar_value(bar, *names):
+    """First present field. Alpaca objects use full names; dicts may use either."""
+    if isinstance(bar, dict):
+        for name in names:
+            if name in bar and bar[name] is not None:
+                return bar[name]
+        return None
+    for name in names:
+        value = getattr(bar, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def _crypto_bar_time(value):
+    """Timezone-aware bar time. Naive values are UTC, which is what Alpaca sends."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(f"crypto bar timestamp {value!r} is not a datetime") from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    raise TypeError(f"crypto bar timestamp must be a datetime, got {type(value).__name__}")
+
+
 class Broker:
     def __init__(self):
         # The trading client refuses to construct without credentials. Placeholder
@@ -340,8 +374,40 @@ class Broker:
 
     @staticmethod
     def _level_bar(b):
+        # Whole shares. Crypto uses _crypto_level_bar so a 0.4 BTC bar is not cut to 0.
         return {"t": b.timestamp, "o": float(b.open), "h": float(b.high),
                 "l": float(b.low), "c": float(b.close), "v": int(b.volume)}
+
+    @staticmethod
+    def _crypto_level_bar(bar):
+        """Alpaca crypto bar, object or dict, as t/o/h/l/c/v.
+
+        `_level_bar` lives on Broker and truncates volume to a share count.
+        Crypto volume is the base-asset amount and is often below 1. Cutting
+        it to an int zeroes the bar, which drops VWAP and blocks the
+        relative-volume gate on a full setup.
+        """
+        raw_time = _crypto_bar_value(bar, "t", "timestamp")
+        if raw_time is None:
+            raise ValueError("crypto bar is missing a timestamp")
+        try:
+            open_ = float(_crypto_bar_value(bar, "o", "open"))
+            high = float(_crypto_bar_value(bar, "h", "high"))
+            low = float(_crypto_bar_value(bar, "l", "low"))
+            close = float(_crypto_bar_value(bar, "c", "close"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("crypto bar is missing OHLC prices") from exc
+        raw_volume = _crypto_bar_value(bar, "v", "volume")
+        try:
+            volume = 0.0 if raw_volume is None else float(raw_volume)
+        except (TypeError, ValueError):
+            volume = 0.0
+        if volume < 0:
+            volume = 0.0
+        return {
+            "t": _crypto_bar_time(raw_time),
+            "o": open_, "h": high, "l": low, "c": close, "v": volume,
+        }
 
     def watchlist_snapshot(self, symbols, now=None):
         """VWAP, opening range, 1-minute setup scores, and quotes. Two data requests."""
@@ -587,7 +653,12 @@ class Broker:
         return {s: data.get(s, []) for s in symbols}
 
     def crypto_watchlist_snapshot(self, symbols, now=None):
-        """1-minute bars plus latest quotes, scored with the long-only crypto setups."""
+        """1-minute bars plus latest quotes, scored with the long-only crypto setups.
+
+        Alpaca's crypto client returns Bar objects. `_level_bar` is a Broker
+        method, not an attribute of the market module, and it is the equity
+        helper. Crypto bars go through `_crypto_level_bar`.
+        """
         symbols = [config.normalize_crypto_symbol(s) for s in symbols if config.is_crypto_symbol(s)]
         raw = self._fetch_crypto_bars(symbols, minutes=1, hours=36)
         quotes = self.crypto_quotes(symbols)
@@ -595,7 +666,7 @@ class Broker:
         rows = []
         for s in symbols:
             rules = self.crypto_asset_rules(s)
-            bars = [market._level_bar(b) if not isinstance(b, dict) else b for b in raw.get(s, [])]
+            bars = [self._crypto_level_bar(b) for b in (raw.get(s) or []) if b is not None]
             info = crypto_market.summarize(bars, quotes.get(s), now=when)
             info["symbol"] = s
             info["signals"] = [] if rules.get("tradable") is False else crypto_market.signals_for(
