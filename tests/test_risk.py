@@ -75,6 +75,12 @@ class RiskTests(unittest.TestCase):
         self.assertIn("below", reason)
         self.assertIn("stop", self.order("SPY", 10, "buy", 100).lower())
 
+    def test_stop_must_clear_the_live_price_by_a_penny(self):
+        self.assertIsNone(self.order("SPY", 10, "buy", 100, stop=99.99))
+        self.assertIn("below", self.order("SPY", 10, "buy", 100, stop=100))
+        self.assertIsNone(self.order("SPY", 10, "sell", 100, stop=100.01))
+        self.assertIn("above", self.order("SPY", 10, "sell", 100, stop=100))
+
     def test_stop_string_is_accepted(self):
         self.assertIsNone(self.order("AAPL", 10, "sell", 100, stop="101.25"))
 

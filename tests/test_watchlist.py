@@ -1,6 +1,7 @@
 """Watchlist parsing. The env var is optional; the default is the liquid names."""
 import os
 import unittest
+from datetime import time
 
 import config
 from config import parse_watchlist, resolve_settings
@@ -32,6 +33,9 @@ class WatchlistTests(unittest.TestCase):
         self.assertEqual(settings["watchlist"], DEFAULT)
         self.assertTrue(settings["signals"]["allow_near"])
         self.assertEqual(settings["signals"]["momentum_bars"], 5)
+        # The default used to stay the string "10:30" and crash every declined cycle.
+        self.assertIsInstance(settings["fallback_time"], time)
+        self.assertEqual(settings["fallback_time"], time(10, 30))
 
     def test_low_restores_the_conservative_book(self):
         settings = resolve_settings({"AGGRESSION": "low"})

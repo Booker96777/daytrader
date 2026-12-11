@@ -5,7 +5,7 @@ AGGRESSION=low restores the old conservative book. Any explicit MAX_* / CYCLE_MI
 WATCHLIST / OPENING_RANGE_MINUTES value overrides the profile.
 """
 import os
-from datetime import time
+from datetime import datetime, time
 
 from dotenv import load_dotenv
 
@@ -118,8 +118,18 @@ def _pick(env, key, default, cast):
     return cast(str(raw).strip())
 
 
-def _hhmm(text):
-    hour, minute = str(text).strip().split(":")
+def as_clock_time(value):
+    """Clock time from a time, a datetime, or 'HH:MM' text.
+
+    `_pick` returns its default unchanged when the env var is unset. The
+    fallback default is the text '10:30', and comparing that with
+    datetime.time raises TypeError. Always run the result through here.
+    """
+    if isinstance(value, datetime):
+        return value.time()
+    if isinstance(value, time):
+        return value
+    hour, minute, *_rest = str(value).strip().split(":")
     return time(int(hour), int(minute))
 
 
@@ -150,7 +160,7 @@ def resolve_settings(env=None):
         "fallback": profile["fallback"],
         "reenter_when_flat": profile["reenter_when_flat"],
         "fallback_size_factor": profile["fallback_size_factor"],
-        "fallback_time": _pick(env, "FALLBACK_TIME", "10:30", _hhmm),
+        "fallback_time": as_clock_time(_pick(env, "FALLBACK_TIME", "10:30", as_clock_time)),
         "signals": signals,
     }
 
