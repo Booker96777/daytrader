@@ -1,6 +1,7 @@
 """The agentic daytrader. Every few minutes Claude looks at the market, reasons,
 and uses tools to trade. Run:  python agent.py      (Ctrl+C to stop)"""
 import json
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -10,8 +11,10 @@ import anthropic
 import config
 import market
 from broker import Broker, fit_stop, held_for_orders, stop_rejection_base
-from config import as_clock_time
+from clocks import as_time
 from risk import RiskManager, order_intent, shares_for, signed_qty
+
+_LOG_LOCK = threading.Lock()
 
 _ET = ZoneInfo("America/New_York")
 
@@ -92,8 +95,11 @@ def _as_dt(value):
 
 def log(kind, **data):
     entry = {"ts": datetime.now().isoformat(timespec="seconds"), "type": kind, **data}
-    with open(config.LOG_FILE, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    line = json.dumps(entry) + "\n"
+    # Equity and crypto each write from their own thread.
+    with _LOG_LOCK:
+        with open(config.LOG_FILE, "a") as f:
+            f.write(line)
     print(f"[{entry['ts'][11:]}] {kind}: {json.dumps(data)[:200]}")
 
 
@@ -338,7 +344,8 @@ class Trader:
         """Force a reduced entry if nothing is on by 10:30, and re-enter when flat on high."""
         if not config.FALLBACK or self._opened_this_cycle:
             return
-        if self._clock_et(clock).time() < as_clock_time(config.FALLBACK_TIME):
+        # as_time() accepts a datetime.time or "HH:MM". Comparing those raw raises TypeError.
+        if as_time(self._clock_et(clock)) < as_time(config.FALLBACK_TIME):
             return
         flat = self._flat()
         first = self.risk.trades_today == 0 and flat
@@ -378,9 +385,7 @@ class Trader:
         acct = self.broker.account()
         if self.risk.check_daily_loss(acct):
             log("halted", why=self.risk.halted_reason)
-            if self.broker.positions():
-                self.broker.close_all()
-                log("flatten", why="daily loss limit")
+            self._flatten_equities("daily loss limit")
             return
 
         self._opened_this_cycle = False
@@ -456,12 +461,25 @@ class Trader:
         close = _as_dt(clock.get("_next_close_dt") or clock["next_close"])
         to_close = close - now
         if to_close <= timedelta(minutes=config.FLATTEN_MINUTES_BEFORE_CLOSE):
-            if self.broker.positions():
-                self.broker.close_all()
-                log("flatten", why="end of day")
+            self._flatten_equities("end of day")
             return 60
         self.cycle(clock)
         return config.CYCLE_MINUTES * 60
+
+    def _flatten_equities(self, why):
+        """Close US equities only. Crypto trades through the stock close and a stock halt.
+
+        Test doubles that only implement close_all still flatten the whole book.
+        """
+        closer = getattr(self.broker, "close_equities", None)
+        if closer is not None:
+            closed = closer() or []
+            if closed:
+                log("flatten", why=why, symbols=list(closed))
+            return
+        if self.broker.positions():
+            self.broker.close_all()
+            log("flatten", why=why)
 
     def run(self):
         log("start", mode="LIVE" if config.LIVE else "PAPER", model=config.MODEL,

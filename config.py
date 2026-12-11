@@ -18,6 +18,13 @@ DEFAULT_WATCHLIST = (
     "SPY,QQQ,IWM,AAPL,NVDA,MSFT,TSLA,AMD,META,AMZN,GOOGL,"
     "NFLX,COIN,PLTR,SMCI,MARA,SOXL,TQQQ,ARM,AVGO"
 )
+# Liquid USD pairs Alpaca paper trading accepts as BTC/USD (slash, not BTCUSD).
+# Both the trading API and the crypto market-data API use this form.
+DEFAULT_CRYPTO_WATCHLIST = (
+    "BTC/USD,ETH/USD,SOL/USD,DOGE/USD,AVAX/USD,LINK/USD,"
+    "LTC/USD,BCH/USD,UNI/USD,AAVE/USD,XRP/USD,DOT/USD"
+)
+_CRYPTO_QUOTES = ("USD", "USDT", "USDC")
 
 # Profile fields that an environment variable can override.
 # signals: how loose a setup has to be before it counts.
@@ -45,7 +52,9 @@ PROFILES = {
             "extension_near": 1.5,
             "gap_min_pct": 0.4,
             "gap_window_minutes": 20,
+            "rolling_range_bars": 60,
         },
+        "crypto_entries_per_cycle": 1,
     },
     "normal": {
         "max_position_pct": 15,
@@ -70,7 +79,9 @@ PROFILES = {
             "extension_near": 1.0,
             "gap_min_pct": 0.25,
             "gap_window_minutes": 30,
+            "rolling_range_bars": 45,
         },
+        "crypto_entries_per_cycle": 1,
     },
     "high": {
         "max_position_pct": 25,
@@ -95,7 +106,9 @@ PROFILES = {
             "extension_near": 0.6,
             "gap_min_pct": 0.15,
             "gap_window_minutes": 45,
+            "rolling_range_bars": 30,
         },
+        "crypto_entries_per_cycle": 2,
     },
 }
 
@@ -107,8 +120,65 @@ def parse_watchlist(raw=None, default=DEFAULT_WATCHLIST):
     return [s.strip().upper() for s in str(raw).split(",") if s.strip()]
 
 
+def normalize_crypto_symbol(symbol):
+    """Alpaca trading and crypto data both want BTC/USD.
+
+    BTCUSD, BTC-USD, and btc/usd are accepted as input and stored as BTC/USD.
+    Equity tickers (AAPL) are returned unchanged and fail is_crypto_symbol.
+    """
+    raw = str(symbol or "").strip().upper().replace(" ", "").replace("-", "/")
+    if not raw:
+        return ""
+    if "/" in raw:
+        base, quote = raw.split("/", 1)
+        if not base or not quote:
+            return ""
+        return f"{base}/{quote}"
+    for quote in _CRYPTO_QUOTES:
+        if raw.endswith(quote) and len(raw) > len(quote):
+            return f"{raw[:-len(quote)]}/{quote}"
+    return raw
+
+
+def is_crypto_symbol(symbol):
+    norm = normalize_crypto_symbol(symbol)
+    if "/" not in norm:
+        return False
+    base, quote = norm.split("/", 1)
+    return bool(base) and quote in _CRYPTO_QUOTES
+
+
+def is_crypto_position(pos):
+    """True for an Alpaca crypto position. Trust asset_class, then the symbol."""
+    if not pos:
+        return False
+    asset_class = pos.get("asset_class")
+    if asset_class is not None and str(asset_class).strip() and str(asset_class).lower() != "none":
+        return str(asset_class).lower() in {"crypto", "crypto_perp"}
+    return is_crypto_symbol(pos.get("symbol", ""))
+
+
+def parse_crypto_watchlist(raw=None, default=DEFAULT_CRYPTO_WATCHLIST):
+    """Comma-separated crypto pairs. Non-crypto tokens are dropped. Order is kept."""
+    if raw is None:
+        raw = default
+    out = []
+    for part in str(raw).split(","):
+        sym = normalize_crypto_symbol(part)
+        if sym and is_crypto_symbol(sym) and sym not in out:
+            out.append(sym)
+    return out
+
+
 def _blank(value):
     return value is None or str(value).strip() == ""
+
+
+def _flag(env, key, default):
+    raw = env.get(key)
+    if _blank(raw):
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _pick(env, key, default, cast):
@@ -145,15 +215,24 @@ def resolve_settings(env=None):
     signals = dict(profile["signals"])
     signals["opening_range_minutes"] = _pick(
         env, "OPENING_RANGE_MINUTES", profile["opening_range_minutes"], int)
+    # Crypto uses the same envelope. An explicit MAX_* applies to both books
+    # unless the matching CRYPTO_* variable is set. The crypto cycle follows
+    # the aggression profile, not CYCLE_MINUTES, so slowing stocks does not
+    # slow the 24/7 book.
+    max_position_pct = _pick(env, "MAX_POSITION_PCT", profile["max_position_pct"], float)
+    max_open_positions = _pick(env, "MAX_OPEN_POSITIONS", profile["max_open_positions"], int)
+    max_gross = _pick(env, "MAX_GROSS_EXPOSURE_PCT", profile["max_gross_exposure_pct"], float)
+    max_trades = _pick(env, "MAX_TRADES_PER_DAY", profile["max_trades_per_day"], int)
+    daily_loss = _pick(env, "DAILY_LOSS_LIMIT_PCT", profile["daily_loss_limit_pct"], float)
+    crypto_raw = env.get("CRYPTO_WATCHLIST")
+    crypto_watchlist = parse_crypto_watchlist(None if _blank(crypto_raw) else crypto_raw)
     return {
         "aggression": name,
-        "max_position_pct": _pick(env, "MAX_POSITION_PCT", profile["max_position_pct"], float),
-        "max_open_positions": _pick(env, "MAX_OPEN_POSITIONS", profile["max_open_positions"], int),
-        "max_gross_exposure_pct": _pick(
-            env, "MAX_GROSS_EXPOSURE_PCT", profile["max_gross_exposure_pct"], float),
-        "max_trades_per_day": _pick(env, "MAX_TRADES_PER_DAY", profile["max_trades_per_day"], int),
-        "daily_loss_limit_pct": _pick(
-            env, "DAILY_LOSS_LIMIT_PCT", profile["daily_loss_limit_pct"], float),
+        "max_position_pct": max_position_pct,
+        "max_open_positions": max_open_positions,
+        "max_gross_exposure_pct": max_gross,
+        "max_trades_per_day": max_trades,
+        "daily_loss_limit_pct": daily_loss,
         "cycle_minutes": _pick(env, "CYCLE_MINUTES", profile["cycle_minutes"], int),
         "opening_range_minutes": signals["opening_range_minutes"],
         "watchlist": watchlist,
@@ -162,6 +241,16 @@ def resolve_settings(env=None):
         "fallback_size_factor": profile["fallback_size_factor"],
         "fallback_time": as_clock_time(_pick(env, "FALLBACK_TIME", "10:30", as_clock_time)),
         "signals": signals,
+        "crypto_enabled": _flag(env, "CRYPTO_ENABLED", True),
+        "crypto_cycle_minutes": _pick(env, "CRYPTO_CYCLE_MINUTES", profile["cycle_minutes"], int),
+        "crypto_watchlist": crypto_watchlist,
+        "crypto_max_position_pct": _pick(env, "CRYPTO_MAX_POSITION_PCT", max_position_pct, float),
+        "crypto_max_open_positions": _pick(env, "CRYPTO_MAX_OPEN_POSITIONS", max_open_positions, int),
+        "crypto_max_gross_exposure_pct": _pick(env, "CRYPTO_MAX_GROSS_EXPOSURE_PCT", max_gross, float),
+        "crypto_max_trades_per_day": _pick(env, "CRYPTO_MAX_TRADES_PER_DAY", max_trades, int),
+        "crypto_daily_loss_limit_pct": _pick(env, "CRYPTO_DAILY_LOSS_LIMIT_PCT", daily_loss, float),
+        "crypto_entries_per_cycle": _pick(
+            env, "CRYPTO_ENTRIES_PER_CYCLE", profile["crypto_entries_per_cycle"], int),
     }
 
 
@@ -197,6 +286,22 @@ MAX_GROSS_EXPOSURE_PCT = _S["max_gross_exposure_pct"]
 MAX_TRADES_PER_DAY = _S["max_trades_per_day"]
 DAILY_LOSS_LIMIT_PCT = _S["daily_loss_limit_pct"]
 FLATTEN_MINUTES_BEFORE_CLOSE = int(os.getenv("FLATTEN_MINUTES_BEFORE_CLOSE", "10"))
+
+# --- Crypto book (24/7, long-only, own loop) ----------------------------
+# On unless CRYPTO_ENABLED is explicitly false/0/off. Cycle length tracks the
+# aggression profile (1 minute on high) unless CRYPTO_CYCLE_MINUTES is set.
+CRYPTO_ENABLED = _S["crypto_enabled"]
+CRYPTO_CYCLE_MINUTES = _S["crypto_cycle_minutes"]
+CRYPTO_WATCHLIST = _S["crypto_watchlist"]
+CRYPTO_MAX_POSITION_PCT = _S["crypto_max_position_pct"]
+CRYPTO_MAX_OPEN_POSITIONS = _S["crypto_max_open_positions"]
+CRYPTO_MAX_GROSS_EXPOSURE_PCT = _S["crypto_max_gross_exposure_pct"]
+CRYPTO_MAX_TRADES_PER_DAY = _S["crypto_max_trades_per_day"]
+CRYPTO_DAILY_LOSS_LIMIT_PCT = _S["crypto_daily_loss_limit_pct"]
+CRYPTO_ENTRIES_PER_CYCLE = _S["crypto_entries_per_cycle"]
+# Alpaca rejects crypto orders under $1 notional. The asset's own min qty still applies.
+CRYPTO_MIN_NOTIONAL = float(os.getenv("CRYPTO_MIN_NOTIONAL", "1") or 1)
+CRYPTO_STATE_FILE = os.getenv("CRYPTO_STATE_FILE", "crypto_state.json")
 # FINRA pattern-day-trader equity floor. Under this, a 4th day trade is blocked.
 PDT_MIN_EQUITY = 25_000
 

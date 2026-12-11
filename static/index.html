@@ -19,8 +19,14 @@
   h1 { font: 600 14px var(--mono); letter-spacing: .08em; margin: 0 8px 0 0; }
   .pill { font: 600 10px var(--mono); padding: 3px 8px; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap; }
   .c-blue { color: var(--blue); } .c-red { color: var(--red); } .c-green { color: var(--green); } .c-dim { color: var(--dim); } .c-amber { color: var(--amber); }
-  #kill { margin-left: auto; background: transparent; color: var(--red); border: 1px solid var(--red); border-radius: 6px; padding: 7px 12px; font: 600 11px var(--mono); cursor: pointer; }
+  .controls { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+  .controls button { background: transparent; border-radius: 6px; padding: 7px 12px; font: 600 11px var(--mono); cursor: pointer; }
+  #kill { color: var(--red); border: 1px solid var(--red); }
   #kill:hover { background: var(--red); color: var(--bg); }
+  #killCrypto { color: var(--amber); border: 1px solid var(--amber); }
+  #killCrypto:hover { background: var(--amber); color: var(--bg); }
+  #resume { color: var(--green); border: 1px solid var(--green); display: none; }
+  #resume:hover { background: var(--green); color: var(--bg); }
   main { display: grid; gap: 12px; padding: 12px 16px 32px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); max-width: 1280px; margin: 0 auto; }
   .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; min-width: 0; }
   .wide { grid-column: 1 / -1; }
@@ -47,8 +53,12 @@
   .ev .t { color: var(--dim); font: 12px var(--mono); }
   .ev .tag { font: 600 10px var(--mono); padding-top: 2px; }
   .ev .body { white-space: pre-wrap; word-break: break-word; }
-  .tag.trade, .tag.fallback { color: var(--green); } .tag.blocked, .tag.halted, .tag.error { color: var(--red); }
-  .tag.summary { color: var(--blue); } .tag.flatten, .tag.declined { color: var(--amber); } .tag.thought, .tag.start { color: var(--dim); }
+  .tag.trade, .tag.fallback, .tag.crypto_trade, .tag.crypto_fallback { color: var(--green); }
+  .tag.blocked, .tag.halted, .tag.error, .tag.crypto_blocked, .tag.crypto_halt, .tag.crypto_error { color: var(--red); }
+  .tag.summary { color: var(--blue); }
+  .tag.flatten, .tag.declined, .tag.crypto_flatten, .tag.crypto_stop, .tag.crypto_target, .tag.crypto_trail, .tag.crypto_paused, .tag.crypto_declined { color: var(--amber); }
+  .tag.thought, .tag.start, .tag.crypto_start, .tag.crypto_resume { color: var(--dim); }
+  .book { font: 600 10px var(--mono); color: var(--amber); letter-spacing: .06em; }
   .limits { color: var(--dim); font-size: 12px; margin-top: 12px; }
   #err { display: none; margin: 12px 16px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 8px; color: var(--red); font-size: 13px; }
   #feed { max-height: 520px; overflow-y: auto; }
@@ -64,7 +74,12 @@
   <span id="mode" class="pill c-blue">PAPER</span>
   <span id="market" class="pill c-dim">MARKET —</span>
   <span id="agent" class="pill c-dim">AGENT —</span>
-  <button id="kill" title="Close every position now">CLOSE ALL</button>
+  <span id="crypto" class="pill c-dim">CRYPTO —</span>
+  <div class="controls">
+    <button id="resume" title="Let the crypto engine open new positions again">RESUME CRYPTO</button>
+    <button id="killCrypto" title="Close crypto positions and pause new crypto entries">CLOSE CRYPTO</button>
+    <button id="kill" title="Close every position now">CLOSE ALL</button>
+  </div>
 </header>
 <div id="err"></div>
 <main>
@@ -76,7 +91,15 @@
       <div><div class="k">Last 30 days</div><div class="v" id="month">—</div></div>
       <div><div class="k">Cash</div><div class="v" id="cash">—</div></div>
       <div><div class="k">Buying power</div><div class="v" id="bp">—</div></div>
+      <div><div class="k">Crypto today</div><div class="v" id="cryptoPnl">—</div></div>
+      <div><div class="k">Exposure</div><div class="v" id="exposure">—</div></div>
     </div>
+  </section>
+
+  <section class="panel wide">
+    <h2>CRYPTO 24/7 <span class="c-dim" id="cryptoMeta"></span></h2>
+    <div class="grid" id="cryptoStats"></div>
+    <div class="limits" id="cryptoLimits"></div>
   </section>
 
   <section class="panel wide">
@@ -101,6 +124,11 @@
   </section>
 
   <section class="panel wide">
+    <h2>CRYPTO POSITIONS</h2>
+    <div id="cryptoPositions" class="empty">No crypto open</div>
+  </section>
+
+  <section class="panel wide">
     <h2>CLOSED TRADES</h2>
     <div id="trades" class="empty">No completed trades yet</div>
   </section>
@@ -109,12 +137,29 @@
     <h2>AGENT FEED</h2>
     <div id="feed" class="empty">Waiting for the agent…</div>
   </section>
+
+  <section class="panel wide">
+    <h2>CRYPTO FEED</h2>
+    <div id="cryptoFeed" class="empty">Waiting for the crypto engine…</div>
+  </section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 const usd = (n, sign) => (n < 0 ? "-" : sign && n > 0 ? "+" : "") + "$" + Math.abs(n).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const cls = n => n > 0 ? "up" : n < 0 ? "down" : "";
 const esc = s => String(s).replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
+const qtyText = q => {
+  const n = Math.abs(Number(q));
+  if (!isFinite(n)) return "—";
+  if (Number.isInteger(n)) return String(n);
+  return n.toLocaleString(undefined, {maximumFractionDigits: 8});
+};
+const priceText = n => {
+  const v = Number(n);
+  if (!isFinite(v)) return "—";
+  const digits = v >= 1000 ? 2 : v >= 1 ? 4 : 6;
+  return v.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: digits});
+};
 let range = "today", last = null;
 
 function statGrid(s) {
@@ -169,10 +214,25 @@ function bodyFor(e) {
   if (e.type === "trade") return `${e.side.toUpperCase()} ${e.qty} ${e.symbol} @ ~${usd(e.price)} — ${e.reason}`;
   if (e.type === "blocked") return `${e.side} ${e.qty} ${e.symbol} blocked: ${e.why}`;
   if (e.type === "summary") return e.summary + (e.notes ? `\nPlan: ${e.notes}` : "") + (e.declined ? `\nDeclined: ${e.declined}` : "");
-  if (e.type === "declined") return e.why || "";
+  if (e.type === "declined" || e.type === "crypto_declined") return e.why || "";
   if (e.type === "fallback") return `FALLBACK ${String(e.side).toUpperCase()} ${e.qty} ${e.symbol} (${e.setup}, ${e.quality})`;
   if (e.type === "start") return `Agent started (${e.mode}, ${e.model})`;
+  if (e.type === "crypto_trade" || e.type === "crypto_fallback") {
+    return `${String(e.side || "buy").toUpperCase()} ${qtyText(e.qty)} ${e.symbol} @ ~${usd(e.price)} stop ${priceText(e.stop)} target ${priceText(e.target)} — ${e.reason || e.setup || ""}`;
+  }
+  if (e.type === "crypto_stop" || e.type === "crypto_target") {
+    return `${e.type === "crypto_target" ? "TARGET" : "STOP"} ${qtyText(e.qty)} ${e.symbol} @ ${priceText(e.price)} pnl ${usd(e.pnl || 0, true)}`;
+  }
+  if (e.type === "crypto_blocked") return `BUY ${qtyText(e.qty)} ${e.symbol} blocked: ${e.why}`;
+  if (e.type === "crypto_trail") return `${e.symbol} trail stop ${priceText(e.stop)}`;
+  if (e.type === "crypto_start") return `Crypto engine started, ${e.cycle_minutes} min cycle`;
+  if (e.type === "crypto_flatten") return `Closed crypto (${e.count == null ? "" : e.count + " positions"}). ${e.why || ""}`.trim();
   return e.text || e.why || e.error || "";
+}
+
+function feedHtml(ev) {
+  return ev.map(e => `<div class="ev"><span class="t">${(e.ts || "").slice(11, 16)}</span>
+    <span class="tag ${e.type}">${e.type.replace(/^crypto_/, "").toUpperCase()}</span><span class="body">${esc(bodyFor(e))}</span></div>`).join("");
 }
 
 async function refresh() {
@@ -183,8 +243,14 @@ async function refresh() {
   $("mode").textContent = s.mode; $("mode").className = "pill " + (s.mode === "LIVE" ? "c-red" : "c-blue");
   if (s.clock) { $("market").textContent = s.clock.is_open ? "MARKET OPEN" : "MARKET CLOSED"; $("market").className = "pill " + (s.clock.is_open ? "c-green" : "c-dim"); }
   const ag = s.agent || {};
-  $("agent").textContent = ag.running ? "AGENT RUNNING" : ag.crashed ? "AGENT STOPPED" : "AGENT OFF";
+  $("agent").textContent = ag.running ? "STOCKS RUNNING" : ag.crashed ? "STOCKS STOPPED" : "STOCKS OFF";
   $("agent").className = "pill " + (ag.running ? "c-green" : "c-red");
+  const cr = s.crypto || {};
+  const cryptoLabel = !cr.enabled ? "CRYPTO OFF" : cr.status === "halted" ? "CRYPTO HALTED" : cr.status === "paused" ? "CRYPTO PAUSED" : cr.running ? "CRYPTO 24/7" : "CRYPTO STARTING";
+  $("crypto").textContent = cryptoLabel;
+  $("crypto").className = "pill " + (!cr.enabled || cr.status === "halted" ? "c-red" : cr.status === "paused" ? "c-amber" : cr.running ? "c-green" : "c-dim");
+  $("resume").style.display = cr.enabled && cr.paused ? "" : "none";
+  $("killCrypto").style.display = cr.enabled ? "" : "none";
   $("updated").textContent = "updated " + new Date().toLocaleTimeString([], {hour: "numeric", minute: "2-digit", second: "2-digit"});
 
   if (s.account) {
@@ -194,21 +260,49 @@ async function refresh() {
     const m = s.equity_month || [];
     if (m.length) { const ch = a.equity - m[0].equity; $("month").textContent = `${usd(ch, true)} (${(ch / m[0].equity * 100).toFixed(2)}%)`; $("month").className = "v " + cls(ch); }
   }
+  const exp = s.exposure || {};
+  $("cryptoPnl").textContent = `${usd(exp.crypto_day_pnl || 0, true)} (${Number(exp.crypto_day_pnl_pct || 0).toFixed(2)}%)`;
+  $("cryptoPnl").className = "v " + cls(exp.crypto_day_pnl || 0);
+  if (exp.combined != null) {
+    const bits = `S ${usd(exp.equity || 0)} · C ${usd(exp.crypto || 0)}`;
+    $("exposure").textContent = exp.combined_pct != null ? `${bits} · ${exp.combined_pct.toFixed(0)}%` : bits;
+  }
   if (s.stats) { $("statsToday").innerHTML = statGrid(s.stats.today); $("statsAll").innerHTML = statGrid(s.stats.all_time); }
   const L = s.limits;
   const names = (s.watchlist || []).join(" ");
   const gross = L.gross_pct != null ? ` · ${L.gross_pct}% gross` : "";
-  $("limits").textContent = `Guardrails: ${L.max_position_pct}% per position · ${L.max_positions} positions${gross} · ${L.max_trades} new opens/day · stops at -${L.daily_loss_pct}% · ${(s.aggression || "").toUpperCase()} · longs and shorts${names ? " · " + names : ""}`;
+  $("limits").textContent = `Stocks: ${L.max_position_pct}% per position · ${L.max_positions} positions${gross} · ${L.max_trades} new opens/day · stops at -${L.daily_loss_pct}% · ${(s.aggression || "").toUpperCase()} · longs and shorts${names ? " · " + names : ""}`;
+  const cl = cr.limits || {};
+  const cryptoNames = (cr.watchlist || []).join(" ");
+  $("cryptoMeta").textContent = cr.last && cr.last.at ? "last cycle " + String(cr.last.at).slice(11, 19) : "";
+  const cryptoItems = [
+    ["Status", cryptoLabel.replace("CRYPTO ", ""), ""],
+    ["Cycle", cr.cycle_minutes ? cr.cycle_minutes + " min" : "—", ""],
+    ["Opens today", `${cr.trades_today || 0}/${cl.max_trades || "—"}`, ""],
+    ["Day P&L", usd(cr.day_pnl || 0, true), cls(cr.day_pnl || 0)],
+    ["Exposure", usd(cr.exposure || 0), ""],
+    ["Open", String(cr.open_positions || 0), ""],
+  ];
+  $("cryptoStats").innerHTML = cryptoItems.map(([k, v, c]) => `<div><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join("");
+  $("cryptoLimits").textContent = cr.enabled
+    ? `Crypto is long-only and runs 24/7, including nights and weekends. ${cl.max_position_pct}% per pair · ${cl.max_positions} positions · ${cl.gross_pct}% gross · ${cl.entries_per_cycle} new names/cycle · halt -${cl.daily_loss_pct}% of equity on the ET day · min ${usd(cl.min_notional || 1)} · ${cr.halted_reason || cr.last && cr.last.note || ""}${cryptoNames ? " · " + cryptoNames : ""}`
+    : "Crypto engine is off (CRYPTO_ENABLED=false).";
 
   const pos = s.positions || [];
-  const qtyText = q => { const n = Math.abs(q); return Number.isInteger(n) ? String(n) : n.toFixed(2); };
   $("positions").className = pos.length ? "scroll" : "empty";
-  $("positions").innerHTML = pos.length ? `<table><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Now</th><th>Value</th><th>P&amp;L</th></tr>` +
+  const bookOf = p => (p.asset_class === "crypto" || String(p.symbol || "").includes("/")) ? "CRYPTO" : "STOCK";
+  $("positions").innerHTML = pos.length ? `<table><tr><th>Book</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Now</th><th>Value</th><th>P&amp;L</th></tr>` +
     pos.map(p => {
       const short = p.side === "short" || p.qty < 0;
-      return `<tr><td>${p.symbol}</td><td class="${short ? "down" : "up"}">${short ? "SHORT" : "LONG"}</td><td>${qtyText(p.qty)}</td><td>${p.avg_entry.toFixed(2)}</td><td>${p.price.toFixed(2)}</td><td>${usd(Math.abs(p.market_value))}</td>
-      <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl, true)} (${p.unrealized_pnl_pct.toFixed(1)}%)</td></tr>`;
+      return `<tr><td class="book">${bookOf(p)}</td><td>${p.symbol}</td><td class="${short ? "down" : "up"}">${short ? "SHORT" : "LONG"}</td><td>${qtyText(p.qty)}</td><td>${priceText(p.avg_entry)}</td><td>${priceText(p.price)}</td><td>${usd(Math.abs(p.market_value))}</td>
+      <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl, true)} (${Number(p.unrealized_pnl_pct || 0).toFixed(1)}%)</td></tr>`;
     }).join("") + `</table>` : "None open";
+
+  const cpos = cr.positions || [];
+  $("cryptoPositions").className = cpos.length ? "scroll" : "empty";
+  $("cryptoPositions").innerHTML = cpos.length ? `<table><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>Now</th><th>Stop</th><th>Target</th><th>Value</th><th>P&amp;L</th></tr>` +
+    cpos.map(p => `<tr><td>${p.symbol}</td><td>${qtyText(p.qty)}</td><td>${priceText(p.avg_entry)}</td><td>${priceText(p.price)}</td><td>${priceText(p.stop)}</td><td>${priceText(p.target)}</td><td>${usd(Math.abs(p.market_value || 0))}</td>
+      <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl || 0, true)} (${Number(p.unrealized_pnl_pct || 0).toFixed(1)}%)</td></tr>`).join("") + `</table>` : "No crypto open";
 
   const tr = (s.stats && s.stats.trades) || [];
   $("trades").className = tr.length ? "scroll" : "empty";
@@ -218,17 +312,27 @@ async function refresh() {
 
   drawCurve();
   const ev = (s.events || []).slice().reverse();
-  $("feed").className = ev.length ? "" : "empty";
-  $("feed").innerHTML = ev.length ? ev.map(e => `<div class="ev"><span class="t">${e.ts.slice(11, 16)}</span>
-    <span class="tag ${e.type}">${e.type.toUpperCase()}</span><span class="body">${esc(bodyFor(e))}</span></div>`).join("") : "Waiting for the agent…";
+  const equityEv = ev.filter(e => !String(e.type || "").startsWith("crypto_"));
+  const cryptoEv = ev.filter(e => String(e.type || "").startsWith("crypto_"));
+  $("feed").className = equityEv.length ? "" : "empty";
+  $("feed").innerHTML = equityEv.length ? feedHtml(equityEv) : "Waiting for the agent…";
+  $("cryptoFeed").className = cryptoEv.length ? "" : "empty";
+  $("cryptoFeed").innerHTML = cryptoEv.length ? feedHtml(cryptoEv) : "Waiting for the crypto engine…";
 }
 
 document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
   range = b.dataset.r; document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b)); drawCurve();
 });
 $("kill").onclick = async () => {
-  if (!confirm("Close every open position right now?")) return;
+  if (!confirm("Close every open position, stocks and crypto, and pause new crypto entries?")) return;
   await fetch("/api/flatten", {method: "POST"}); refresh();
+};
+$("killCrypto").onclick = async () => {
+  if (!confirm("Close crypto positions and pause new crypto entries? Stocks stay open.")) return;
+  await fetch("/api/flatten/crypto", {method: "POST"}); refresh();
+};
+$("resume").onclick = async () => {
+  await fetch("/api/crypto/resume", {method: "POST"}); refresh();
 };
 refresh(); setInterval(refresh, 10000);
 </script>

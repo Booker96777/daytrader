@@ -370,16 +370,24 @@ class ClockAndFlattenTests(_Book):
         self.assertEqual(delay, 60)
 
     def test_end_of_day_flatten_cancels_a_resting_stop(self):
+        # Stock flatten closes equities through close_position (cancel_orders=true)
+        # and leaves the crypto book open.
         cancelled = []
-        flags = {}
+        deleted = []
+
+        def pos(symbol, side, qty, asset_class):
+            return type("P", (), {
+                "symbol": symbol, "side": side, "qty": qty, "asset_class": asset_class,
+                "avg_entry_price": "180", "current_price": "170",
+                "market_value": "-510", "unrealized_pl": "30", "unrealized_plpc": "0.05",
+            })()
 
         class Trading:
             def get_all_positions(self):
-                return [type("P", (), {
-                    "symbol": "GOOGL", "side": "short", "qty": "3",
-                    "avg_entry_price": "180", "current_price": "170",
-                    "market_value": "-510", "unrealized_pl": "30", "unrealized_plpc": "0.05",
-                })()]
+                return [
+                    pos("GOOGL", "short", "3", "us_equity"),
+                    pos("BTC/USD", "long", "0.1", "crypto"),
+                ]
 
             def get_orders(self, _req):
                 leg = type("L", (), {"id": "stop-leg", "symbol": "GOOGL", "legs": None})()
@@ -388,15 +396,16 @@ class ClockAndFlattenTests(_Book):
             def cancel_order_by_id(self, oid):
                 cancelled.append(str(oid))
 
-            def close_all_positions(self, cancel_orders=None):
-                flags["cancel_orders"] = cancel_orders
+            def delete(self, path, params=None):
+                deleted.append((path, dict(params or {})))
+                return {"id": "flat-1", "status": "accepted"}
 
         broker = Broker.__new__(Broker)
         broker.trading = Trading()
         trader = Trader(broker=broker, client=object())
         now = datetime(2026, 12, 10, 20, 55, tzinfo=timezone.utc)
         trader.step(clock(now, now + timedelta(minutes=5)))
-        self.assertTrue(flags["cancel_orders"])
+        self.assertEqual(deleted, [("/positions/GOOGL", {"cancel_orders": True})])
         self.assertCountEqual(cancelled, ["oto-parent", "stop-leg"])
 
 

@@ -8,14 +8,18 @@ your paper balance, trade stats and the agent's thinking, and you can open it fr
 ## Files
 
 ```
-app.py        start here: runs the agent + the dashboard in one process
-agent.py      the loop: wakes Claude, gives it tools, runs what it asks for
-risk.py       hard limits every order must pass. Claude can't bypass these
-broker.py     talks to Alpaca (market data, account, orders, history)
-market.py     VWAP, opening range, and the per-symbol snapshot
-stats.py      turns filled orders into long and short round trips, win rate, P&L
-static/       the dashboard page
-config.py     every setting, read from environment variables / .env
+app.py          start here: equity agent, 24/7 crypto engine, and the dashboard
+agent.py        equity loop: wakes Claude during US market hours
+crypto_agent.py crypto loop: long-only, runs nights and weekends, no model calls
+crypto_market.py  24/7 VWAP, rolling range, and long-only setup scores
+crypto_risk.py  crypto size, exposure, and the ET-day loss halt
+risk.py         hard limits every equity order must pass
+broker.py       Alpaca market data, account, equity orders, and crypto orders
+market.py       equity VWAP, opening range, and the per-symbol snapshot
+clocks.py       time comparisons that never mix a clock time with a string
+stats.py        turns filled orders into long and short round trips, win rate, P&L
+static/         the dashboard page
+config.py       every setting, read from environment variables / .env
 ```
 
 ## 1. Get your keys (tonight, ~5 min)
@@ -53,7 +57,8 @@ Finally **Settings → Networking → Generate Domain**. That URL is your dashbo
 Open it on your phone; the browser asks for a login (type anything as the username,
 your `DASHBOARD_PASSWORD` as the password). Bookmark it or add it to your home screen.
 
-The agent waits while the market is closed and starts trading at 9:30 ET on its own.
+The equity agent waits while the stock market is closed and starts at 9:30 ET on its own.
+Crypto, if enabled (the default), trades through the close, overnight, and on weekends.
 
 ## Run it on your own computer instead
 
@@ -72,7 +77,9 @@ It only trades while the computer is awake and the terminal is open.
   best/worst, profit factor, average hold time
 - **Open positions** (long and short) and **closed trades** (longs and covers)
 - **Agent feed**: every thought, trade, blocked order and plan
-- **CLOSE ALL**: kill switch that flattens everything immediately, shorts included
+- **CLOSE ALL**: kill switch that flattens stocks and crypto, and pauses new crypto entries
+- **CLOSE CRYPTO** / **RESUME CRYPTO**: flatten or resume the crypto book only
+- **Crypto 24/7**: status, cycle, day P&L, exposure versus stocks, open crypto positions with stop and target, and a crypto activity feed
 
 Balance and trade stats come straight from Alpaca, so they're the real record of the
 account. The agent feed resets if the server restarts.
@@ -130,28 +137,79 @@ overrides the profile.
 | Opening range | 30 min | 15 min | 5 min |
 | Near-miss signals | off | on, half size | on, half size |
 | 10:30 fallback | off | one reduced entry if still flat | same, and re-enter whenever flat again |
+| Crypto entries / cycle | 1 | 1 | 2 |
+| Crypto rolling range | 60 bars | 45 bars | 30 bars |
+
+Crypto uses the same percentages and the same daily trade and loss numbers. Its position slots are its own, so a full stock book does not block a crypto entry. See below.
+
+## Crypto, 24/7
+
+`CRYPTO_ENABLED` defaults to on. Set it to `false` (or `0` / `off`) to run stocks only. `CRYPTO_CYCLE_MINUTES` defaults to the aggression profile (1 minute on `high`, 2 on `normal`, 5 on `low`). Setting `CYCLE_MINUTES` for stocks does not change the crypto cycle.
+
+The crypto engine is a second thread in the same process. It does not wait for the US cash session, it does not flatten at 15:50 ET, and it does not call Claude. The equity loop can be inside a model turn and crypto still places and manages orders. The dashboard stays on the main thread.
+
+Default watchlist (`CRYPTO_WATCHLIST` overrides it). Alpaca's trading API and crypto data API both use the slash form. `BTCUSD` in the env var is normalized to `BTC/USD`.
+
+`BTC/USD, ETH/USD, SOL/USD, DOGE/USD, AVAX/USD, LINK/USD, LTC/USD, BCH/USD, UNI/USD, AAVE/USD, XRP/USD, DOT/USD`
+
+Long only. Setups, scored on 1-minute crypto bars and the latest crypto quote. VWAP resets at midnight ET so overnight hours count. A near-miss is half size when the profile allows it (`normal` and `high`). From a flat book the engine takes the best signal that passes risk instead of sitting out.
+
+- **Rolling-range breakout.** Break of the prior N-bar high (N is 30 on `high`). Stop back through the level. Target 1.5R.
+- **1-minute momentum.** Break of the prior N-bar high (N is 5 on `high`). Stop just beyond it.
+- **VWAP reclaim.** Cross back above the ET-day VWAP.
+- **EMA 9/20 bullish cross** with price on the VWAP side, and an **EMA9 pullback** in an uptrend.
+- **Mean reversion** when price is stretched below VWAP and stalls. Target VWAP, via the same 1.5R target math.
+- No shorts, no opening-range clock, and no 10:30 fallback clock. The flat-book entry is the fallback, and it runs at 3am the same way it runs at noon.
+
+Sizing matches stocks: 25% of equity per pair on `high`, up to 8 concurrent crypto positions, 150% gross for the crypto book, 30 new opens per ET day, done for the day at -5%. Those are dedicated caps. Stocks keep their own 8 slots and their own gross cap, so the two books together can reach twice the profile gross cap. Buying power is shared, and a cash account will run out of it before that. Quantities are fractional. Orders below Alpaca's minimum qty or the $1 minimum notional (`CRYPTO_MIN_NOTIONAL`) are skipped.
+
+The crypto daily loss is the crypto book's own P&L since midnight ET, including Saturday and Sunday. It is not Alpaca's equity-session day P&L. Hitting it flattens crypto only and pauses new crypto entries until the next ET date. A stock daily-loss halt still flattens stocks only. After a restart the ET-day baseline is reloaded from `crypto_state.json`.
+
+### Alpaca crypto constraints
+
+Checked against the alpaca-py enums shipped with this app:
+
+- Crypto order types are market, limit, and stop_limit. There is no stop-market and no trailing-stop order.
+- Crypto order class is simple only. Bracket, OTO, and OCO are equity-only, so a crypto entry cannot carry an equity-style bracket stop.
+- Time in force is `gtc` or `ioc`. Market orders are sent IOC. The protective order is a GTC sell stop-limit, with the limit a little under the stop so it can fill.
+- The engine also checks the stop, the target, and a software trail every cycle. The trail ratchets one initial risk behind the peak and never loosens. Replacing the resting stop-limit cancels the old order first (it holds quantity). Between that cancel and the new ack, the software stop is the protection.
+- Closing a crypto position cancels open orders on that pair first, then closes. If Alpaca answers `held_for_orders` / insufficient qty, it cancels again and retries. The symbol in the URL is encoded (`BTC%2FUSD`); a raw slash is a different path and the close never arrives.
+- Crypto is long-only. A sell with no long is rejected in code before it is sent.
+- The pattern-day-trader rule is not applied to crypto.
+- An untradable symbol is skipped for the cycle. Alpaca's supported list can change; the default pairs above are the liquid ones paper accounts usually have.
 
 ## Guardrails
 
-- Paper only unless `LIVE_TRADING=yes-i-understand-the-risk`
-- Watchlist symbols only, whole shares, long or short
+- Paper only unless `LIVE_TRADING=yes-i-understand-the-risk`. Crypto uses the same switch and the same Alpaca keys. Leave it unset to stay on paper
+- Equity watchlist symbols only, whole shares, long or short. Crypto pairs only, fractional qty, long only
 - Gross exposure counts longs and shorts by absolute value. On a margin account the order can use day-trade buying power; a cash account cannot
 - Closing a long or covering a short is still allowed after the open cap
 - Every new long or short needs a stop on the correct side of the price. The loss if it fills has to fit in the remaining daily loss budget. The stop is a resting Alpaca order
-- The daily loss halt closes everything, shorts included, and stops until tomorrow
-- Closes everything 10 minutes before the bell
+- The equity daily loss halt closes equities, shorts included, and stops equity entries until tomorrow. Crypto positions are left open
+- Closes equities 10 minutes before the bell. Crypto is not flattened then
 - Shorts only when the account can short (margin multiplier at least 2) and the symbol is shortable, marginable, and easy to borrow
 - Under $25,000, a new day trade is blocked once the account is flagged pattern-day-trader or already has 3 day trades. A paper account over $25,000 is not blocked by that rule. Closing is still allowed
 
-Other settings: `WATCHLIST`, `CYCLE_MINUTES`, `OPENING_RANGE_MINUTES`, `FALLBACK_TIME`,
+Other equity settings: `WATCHLIST`, `CYCLE_MINUTES`, `OPENING_RANGE_MINUTES`, `FALLBACK_TIME`,
 `CLAUDE_MODEL`, `MAX_POSITION_PCT`, `MAX_OPEN_POSITIONS`, `MAX_GROSS_EXPOSURE_PCT`,
 `MAX_TRADES_PER_DAY`, `DAILY_LOSS_LIMIT_PCT`.
+
+Crypto settings, all optional: `CRYPTO_ENABLED`, `CRYPTO_CYCLE_MINUTES`, `CRYPTO_WATCHLIST`,
+`CRYPTO_MAX_POSITION_PCT`, `CRYPTO_MAX_OPEN_POSITIONS`, `CRYPTO_MAX_GROSS_EXPOSURE_PCT`,
+`CRYPTO_MAX_TRADES_PER_DAY`, `CRYPTO_DAILY_LOSS_LIMIT_PCT`, `CRYPTO_ENTRIES_PER_CYCLE`,
+`CRYPTO_MIN_NOTIONAL`. An explicit `MAX_POSITION_PCT` (and the other `MAX_*` / `DAILY_LOSS_LIMIT_PCT`
+values) applies to crypto too, unless the matching `CRYPTO_*` variable is set.
 
 ## Railway
 
 No new required variable. Keys, `DASHBOARD_PASSWORD`, and `LIVE_TRADING` stay as they are.
 Leave `LIVE_TRADING` unset to stay on paper. Do not set `AGGRESSION` if you want the new
-aggressive defaults: unset means `high`.
+aggressive defaults: unset means `high`. Crypto turns on with those defaults. Set
+`CRYPTO_ENABLED=false` to keep the previous stocks-only behavior without a code change.
+
+Optional crypto tuning, same place as the other variables: `CRYPTO_CYCLE_MINUTES`,
+`CRYPTO_WATCHLIST`, and the `CRYPTO_MAX_*` / `CRYPTO_DAILY_LOSS_LIMIT_PCT` caps. Unset
+means "match the aggression profile". `CRYPTO_WATCHLIST` symbols can be `BTC/USD` or `BTCUSD`.
 
 If the service already has `WATCHLIST` or `CYCLE_MINUTES`, those override the new defaults.
 Delete `WATCHLIST` to scan the 20 names, and delete `CYCLE_MINUTES` (or set it to `1`) for
@@ -162,9 +220,12 @@ fallback entry all show in the agent feed.
 
 ## Costs
 
-A 1-minute cycle is about 390 model calls a day, and the prompt now includes a ranked signal
-list. Check the Anthropic console after day one and set a monthly spend limit. To cut it:
-`AGGRESSION=low`, `CYCLE_MINUTES=5`, or `CLAUDE_MODEL=claude-haiku-5-5`.
+The equity loop on a 1-minute cycle is about 390 model calls per regular session (6.5 hours).
+The crypto loop does not call the model: a 1-minute crypto cycle is about 1,440 local passes
+a day, including weekends, and 0 Anthropic calls. Weekends are 0 model calls. Check the
+Anthropic console after day one and set a monthly spend limit. To cut the equity calls:
+`AGGRESSION=low`, `CYCLE_MINUTES=5`, or `CLAUDE_MODEL=claude-haiku-5-5`. That does not slow
+crypto; set `CRYPTO_CYCLE_MINUTES` or `CRYPTO_ENABLED=false` for the crypto book.
 
 ## Honest notes
 
