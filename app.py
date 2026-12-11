@@ -1,7 +1,11 @@
-"""One process that does everything: runs the trading agent in the background and
-serves the password-protected dashboard. This is what the cloud server runs.
+"""One process that does everything: the equity agent, the 24/7 crypto engine,
+and the password-protected dashboard.
 
     python app.py     -> dashboard on http://localhost:8000 (or $PORT on a server)
+
+The two trading loops are daemon threads. Neither one calls into the other, so
+a long equity model turn cannot stall crypto, and the crypto cycle cannot stall
+the dashboard.
 """
 import json
 import os
@@ -15,11 +19,24 @@ import config
 import stats
 from agent import Trader, log
 from broker import Broker
+from config import is_crypto_position, normalize_crypto_symbol
+from crypto_agent import CryptoTrader
 
 app = Flask(__name__, static_folder="static")
 broker = Broker()
 PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
 agent_status = {"running": False, "started": None, "crashed": None}
+crypto_status = {"running": False, "started": None, "crashed": None,
+                 "enabled": config.CRYPTO_ENABLED, "trader": None}
+
+FEED_TYPES = (
+    "thought", "trade", "blocked", "summary", "halted", "flatten",
+    "error", "start", "declined", "fallback",
+    "crypto_trade", "crypto_blocked", "crypto_stop", "crypto_target",
+    "crypto_trail", "crypto_halt", "crypto_flatten", "crypto_fallback",
+    "crypto_error", "crypto_declined", "crypto_start", "crypto_paused",
+    "crypto_resume", "crypto_disabled",
+)
 
 
 def protected(fn):
@@ -40,6 +57,94 @@ def read_log(n=400):
         return [json.loads(l) for l in f.readlines()[-n:] if l.strip()]
 
 
+def _notional(positions):
+    return sum(abs(float(p.get("market_value") or 0)) for p in positions)
+
+
+def _unrealized(positions):
+    return sum(float(p.get("unrealized_pnl") or 0) for p in positions)
+
+
+def crypto_payload(positions, trader):
+    """Dashboard block for the crypto book. Safe when the engine has not started."""
+    plans = {}
+    if trader is not None:
+        view = trader.status()
+        plans = trader.risk.plans or {}
+    elif not config.CRYPTO_ENABLED:
+        view = {"enabled": False, "running": False, "status": "disabled", "session": "24/7",
+                "cycle_minutes": config.CRYPTO_CYCLE_MINUTES, "watchlist": list(config.CRYPTO_WATCHLIST),
+                "trades_today": 0, "halted_reason": None, "paused": False, "day": None,
+                "day_pnl": 0.0, "day_pnl_pct": 0.0, "last": None, "plans": {},
+                "limits": _crypto_limits()}
+    else:
+        view = {"enabled": True, "running": bool(crypto_status.get("running")),
+                "status": "starting" if crypto_status.get("running") else "off",
+                "session": "24/7", "cycle_minutes": config.CRYPTO_CYCLE_MINUTES,
+                "watchlist": list(config.CRYPTO_WATCHLIST), "trades_today": 0,
+                "halted_reason": crypto_status.get("crashed"), "paused": False, "day": None,
+                "day_pnl": 0.0, "day_pnl_pct": 0.0, "last": None, "plans": {},
+                "limits": _crypto_limits()}
+    crypto_positions = []
+    equity_positions = []
+    for pos in positions or []:
+        if is_crypto_position(pos):
+            sym = normalize_crypto_symbol(pos.get("symbol"))
+            plan = plans.get(sym) or {}
+            crypto_positions.append({
+                **pos,
+                "symbol": sym or pos.get("symbol"),
+                "stop": plan.get("stop"),
+                "target": plan.get("target"),
+                "peak": plan.get("peak"),
+                "initial_stop": plan.get("initial_stop"),
+                "setup": plan.get("setup"),
+            })
+        else:
+            equity_positions.append(pos)
+    equity_exposure = _notional(equity_positions)
+    crypto_exposure = _notional(crypto_positions)
+    view["positions"] = crypto_positions
+    view["exposure"] = crypto_exposure
+    view["equity_positions"] = len(equity_positions)
+    view["open_positions"] = len(crypto_positions)
+    return view, {
+        "equity": equity_exposure,
+        "crypto": crypto_exposure,
+        "combined": equity_exposure + crypto_exposure,
+        "equity_unrealized": _unrealized(equity_positions),
+        "crypto_unrealized": _unrealized(crypto_positions),
+        "crypto_day_pnl": view.get("day_pnl") or 0.0,
+        "crypto_day_pnl_pct": view.get("day_pnl_pct") or 0.0,
+    }
+
+
+def _crypto_limits():
+    return {
+        "max_position_pct": config.CRYPTO_MAX_POSITION_PCT,
+        "max_positions": config.CRYPTO_MAX_OPEN_POSITIONS,
+        "gross_pct": config.CRYPTO_MAX_GROSS_EXPOSURE_PCT,
+        "max_trades": config.CRYPTO_MAX_TRADES_PER_DAY,
+        "daily_loss_pct": config.CRYPTO_DAILY_LOSS_LIMIT_PCT,
+        "entries_per_cycle": config.CRYPTO_ENTRIES_PER_CYCLE,
+        "min_notional": config.CRYPTO_MIN_NOTIONAL,
+    }
+
+
+def _record_crypto_closes(trader, positions):
+    if trader is None:
+        return
+    for pos in positions:
+        if not is_crypto_position(pos):
+            continue
+        entry = float(pos.get("avg_entry") or 0)
+        price = float(pos.get("price") or entry)
+        qty = abs(float(pos.get("qty") or 0))
+        trader.risk.record_close(pos.get("symbol"), (price - entry) * qty)
+    trader.risk.clear_plans()
+    trader.risk.save()
+
+
 @app.route("/")
 @protected
 def index():
@@ -54,27 +159,72 @@ def state():
         "max_position_pct": config.MAX_POSITION_PCT, "max_positions": config.MAX_OPEN_POSITIONS,
         "gross_pct": config.MAX_GROSS_EXPOSURE_PCT,
         "max_trades": config.MAX_TRADES_PER_DAY, "daily_loss_pct": config.DAILY_LOSS_LIMIT_PCT}}
+    positions = []
     try:
         clock = broker.clock()
         out["clock"] = {k: v for k, v in clock.items() if not k.startswith("_")}
         out["account"] = broker.account()
-        out["positions"] = broker.positions()
+        positions = broker.positions()
+        out["positions"] = positions
         out["stats"] = stats.build(broker.filled_orders(days=30))
         out["equity_today"] = broker.portfolio_history("1D", "5Min")
         out["equity_month"] = broker.portfolio_history("1M", "1D")
     except Exception as e:
         out["error"] = str(e)
-    out["events"] = [e for e in read_log() if e["type"] in
-                     ("thought", "trade", "blocked", "summary", "halted", "flatten",
-                      "error", "start", "declined", "fallback")][-60:]
+        out["positions"] = positions
+    crypto, exposure = crypto_payload(positions, crypto_status.get("trader"))
+    equity = float((out.get("account") or {}).get("equity") or 0)
+    if equity:
+        exposure["equity_pct"] = exposure["equity"] / equity * 100
+        exposure["crypto_pct"] = exposure["crypto"] / equity * 100
+        exposure["combined_pct"] = exposure["combined"] / equity * 100
+    out["crypto"] = crypto
+    out["exposure"] = exposure
+    crypto_status_public = {k: v for k, v in crypto_status.items() if k != "trader"}
+    out["crypto_engine"] = crypto_status_public
+    out["events"] = [e for e in read_log() if e.get("type") in FEED_TYPES][-60:]
     return jsonify(out)
 
 
 @app.route("/api/flatten", methods=["POST"])
 @protected
 def flatten():
+    trader = crypto_status.get("trader")
+    if trader:
+        trader.pause(why="manual kill switch")
+    try:
+        before = broker.positions()
+    except Exception:
+        before = []
     broker.close_all()
+    _record_crypto_closes(trader, before)
     log("flatten", why="manual kill switch")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/flatten/crypto", methods=["POST"])
+@protected
+def flatten_crypto():
+    """Close crypto only and pause new crypto entries until RESUME."""
+    trader = crypto_status.get("trader")
+    if trader:
+        trader.pause(why="manual crypto flatten")
+        trader.flatten(why="manual crypto flatten")
+    else:
+        for pos in broker.positions():
+            if is_crypto_position(pos):
+                broker.close_crypto_position(pos.get("symbol"))
+        log("crypto_flatten", why="manual crypto flatten")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/crypto/resume", methods=["POST"])
+@protected
+def resume_crypto():
+    trader = crypto_status.get("trader")
+    if trader is None:
+        return jsonify({"ok": False, "error": "crypto engine is not running"}), 409
+    trader.resume()
     return jsonify({"ok": True})
 
 
@@ -87,10 +237,37 @@ def run_agent():
         log("error", error=f"Agent stopped: {e}")
 
 
+def run_crypto():
+    if not config.CRYPTO_ENABLED:
+        crypto_status.update(running=False, enabled=False, trader=None)
+        log("crypto_disabled", why="CRYPTO_ENABLED is off")
+        return
+    crypto_status.update(running=True, enabled=True,
+                         started=datetime.now().isoformat(timespec="seconds"))
+    try:
+        # Own Alpaca clients so a slow equity request cannot block a crypto order.
+        trader = CryptoTrader(broker=Broker())
+        crypto_status["trader"] = trader
+        trader.run()
+    except Exception as e:
+        crypto_status.update(running=False, crashed=str(e))
+        log("crypto_error", error=f"Crypto engine stopped: {e}")
+
+
+def start_background():
+    """Start the equity loop and, unless disabled, the crypto loop. Returns the threads."""
+    threads = [threading.Thread(target=run_agent, name="equities", daemon=True)]
+    if config.CRYPTO_ENABLED:
+        threads.append(threading.Thread(target=run_crypto, name="crypto", daemon=True))
+    for thread in threads:
+        thread.start()
+    return threads
+
+
 if __name__ == "__main__":
     if not (config.ALPACA_KEY and config.ALPACA_SECRET and config.ANTHROPIC_KEY):
         raise SystemExit("Missing keys. Set ALPACA_API_KEY, ALPACA_SECRET_KEY, ANTHROPIC_API_KEY.")
     if not PASSWORD:
         print("WARNING: DASHBOARD_PASSWORD is not set, so anyone with the link can see it.")
-    threading.Thread(target=run_agent, daemon=True).start()
+    start_background()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", config.DASHBOARD_PORT)))

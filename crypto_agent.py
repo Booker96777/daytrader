@@ -1,0 +1,405 @@
+"""24/7 crypto engine. Runs on its own loop, next to the equity agent, and never
+waits for the US cash session or flattens at 15:50 ET.
+
+Alpaca crypto is long-only and has no bracket, OCO, stop-market, or trailing-stop
+orders. Stops and targets are checked every cycle against the latest quote. A
+GTC stop-limit rests at the broker as a backstop for the gap between cycles.
+Closing a pair cancels open orders first so the close is not rejected for
+held_for_orders.
+
+The engine does not call the model. Signals are scored locally, which keeps
+Anthropic traffic on the equity loop only.
+"""
+import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import config
+import crypto_market
+from clocks import as_datetime
+from config import is_crypto_position, normalize_crypto_symbol
+from crypto_risk import CryptoRisk, crypto_qty_for
+
+_ET = ZoneInfo("America/New_York")
+_MISSED = {"canceled", "cancelled", "expired", "rejected", "suspended"}
+
+
+def _crypto_positions(positions):
+    return [p for p in positions or [] if is_crypto_position(p)]
+
+
+def _bid(quote, pos):
+    if quote and quote.get("bid"):
+        return float(quote["bid"])
+    if pos and pos.get("price"):
+        return float(pos["price"])
+    if quote and quote.get("ask"):
+        return float(quote["ask"])
+    return None
+
+
+def order_filled(result):
+    """IOC market orders fill or die immediately. A zero-fill cancel is a miss."""
+    if not result:
+        return False
+    status = str(result.get("status") or "").lower()
+    filled = float(result.get("filled_qty") or 0)
+    if filled > 0:
+        return True
+    if status in _MISSED:
+        return False
+    return True
+
+
+class CryptoTrader:
+    def __init__(self, broker, risk=None):
+        self.broker = broker
+        path = None if risk is not None else config.CRYPTO_STATE_FILE
+        self.risk = risk if risk is not None else CryptoRisk(state_path=path)
+        self.paused = bool(self.risk.paused)
+        self.last = {"at": None, "signals": 0, "opened": 0, "exits": 0, "note": "not started"}
+        self.day_pnl = 0.0
+        self.day_pnl_pct = 0.0
+
+    # ---- one cycle ------------------------------------------------------
+    def step(self, now=None):
+        """One 24/7 pass. Returns seconds until the next pass.
+
+        `now` is only for tests. The live loop does not consult the equity clock,
+        so a closed stock market and the 15:50 flatten do not apply.
+        """
+        now = as_datetime(now or datetime.now(timezone.utc))
+        self.cycle(now)
+        minutes = max(int(config.CRYPTO_CYCLE_MINUTES or 1), 1)
+        return minutes * 60
+
+    def cycle(self, now=None):
+        from agent import log
+
+        now = as_datetime(now or datetime.now(timezone.utc))
+        positions = _crypto_positions(self.broker.positions())
+        self.risk.new_day(now.astimezone(_ET).date(), positions)
+        self.paused = bool(self.paused or self.risk.paused)
+        account = self.broker.account()
+        equity = float(account.get("equity") or 0)
+        halted, pnl, pct = self.risk.check_daily_loss(positions, equity)
+        self.day_pnl, self.day_pnl_pct = pnl, pct
+        if halted:
+            log("crypto_halt", why=halted, day_pnl=round(pnl, 2))
+            if positions:
+                self.flatten(why="crypto daily loss")
+            self._remember(now, 0, 0, 0, halted)
+            self.risk.save()
+            return
+
+        try:
+            rows = self.broker.crypto_watchlist_snapshot(config.CRYPTO_WATCHLIST, now=now)
+        except Exception as exc:
+            log("crypto_error", error=f"snapshot failed: {exc}")
+            rows = []
+        quotes = {row["symbol"]: {"bid": row.get("bid"), "ask": row.get("ask")} for row in rows}
+
+        exits = self._enforce_exits(positions, quotes)
+        positions = _crypto_positions(self.broker.positions())
+        opened = 0
+        if self.paused:
+            note = "paused; managing stops only"
+        elif not rows and not positions:
+            note = "no crypto data this cycle"
+        else:
+            opened, note = self._enter(rows, positions, account)
+            positions = _crypto_positions(self.broker.positions())
+        self._sync_protection(positions, quotes)
+        self._remember(now, len(crypto_market.rank_signals(rows)), opened, exits, note)
+        self.risk.save()
+
+    def _remember(self, now, signals, opened, exits, note):
+        self.last = {
+            "at": now.isoformat(timespec="seconds"),
+            "signals": signals,
+            "opened": opened,
+            "exits": exits,
+            "note": note,
+        }
+
+    def _enforce_exits(self, positions, quotes):
+        from agent import log
+
+        exits = 0
+        for pos in positions:
+            sym = normalize_crypto_symbol(pos.get("symbol"))
+            plan = self.risk.plans.get(sym)
+            price = _bid(quotes.get(sym), pos)
+            if price is None:
+                continue
+            if plan is None:
+                plan = self._adopt(pos, price)
+            # Trail off the bid we can actually sell. A stale mark above the bid
+            # would ratchet the stop through the market and flatten immediately.
+            crypto_market.ratchet_stop(plan, price)
+            reason = None
+            if price >= float(plan["target"]):
+                reason = "target"
+            elif price <= float(plan["stop"]):
+                reason = "stop"
+            if reason is None:
+                if float(plan["stop"]) > float(plan.get("initial_stop") or plan["stop"]) + 1e-12:
+                    moved = float(plan["stop"])
+                    if abs(moved - float(plan.get("logged_stop") or 0)) / moved > 0.001:
+                        plan["logged_stop"] = moved
+                        log("crypto_trail", symbol=sym, stop=moved, peak=plan.get("peak"))
+                continue
+            exit_px = price
+            entry = float(pos.get("avg_entry") or plan.get("entry") or exit_px)
+            qty = abs(float(pos.get("qty") or 0))
+            try:
+                self.broker.close_crypto_position(sym)
+            except Exception as exc:
+                log("crypto_error", error=f"{sym} {reason} close failed: {exc}")
+                continue
+            realized = (exit_px - entry) * qty
+            self.risk.record_close(sym, realized)
+            kind = "crypto_target" if reason == "target" else "crypto_stop"
+            log(kind, symbol=sym, qty=qty, price=exit_px, stop=plan.get("initial_stop"),
+                target=plan.get("target"), pnl=round(realized, 2))
+            exits += 1
+        return exits
+
+    def _adopt(self, pos, price):
+        """A position with no plan (restart, or a fill we didn't record) gets a stop."""
+        entry = float(pos.get("avg_entry") or price)
+        risk = max(entry * 0.01, 0.0)
+        stop = crypto_market.round_price(min(entry, price) - risk)
+        if stop is None or stop >= price:
+            stop = crypto_market.round_price(price * 0.99)
+        target = crypto_market.round_price(entry + 1.5 * (entry - stop))
+        plan = {
+            "entry": entry, "stop": stop, "initial_stop": stop,
+            "initial_risk": max(entry - stop, price * 0.01),
+            "target": target, "peak": max(entry, price),
+            "qty": abs(float(pos.get("qty") or 0)),
+            "resting_stop": None, "adopted": True,
+        }
+        self.risk.plans[normalize_crypto_symbol(pos.get("symbol"))] = plan
+        return plan
+
+    def _enter(self, rows, positions, account):
+        from agent import log
+
+        held = {normalize_crypto_symbol(p.get("symbol")) for p in positions}
+        was_flat = not held
+        signals = crypto_market.rank_signals(rows)
+        if not signals:
+            return 0, "no ranked signal"
+        opened = 0
+        cap = max(int(config.CRYPTO_ENTRIES_PER_CYCLE or 1), 1)
+        blocked = []
+        # The broker may not show a fill until the next poll. Track it locally so
+        # this cycle can't open the same name twice or blow through the gross cap.
+        book = list(positions)
+        account = dict(account)
+        for sig in signals:
+            if opened >= cap:
+                break
+            sym = sig["symbol"]
+            if sym in held:
+                continue
+            if sig.get("side") != "long":
+                continue
+            rules = self._rules(sym)
+            factor = float(sig.get("size_factor") or 1)
+            # Near-misses are half size. A flat book still takes them on profiles
+            # that allow near signals, so the engine does not sit out.
+            day_pnl = self.risk.day_pnl(book)
+            qty = crypto_qty_for(sig["entry"], sig["stop"], account, factor, rules, day_pnl=day_pnl)
+            if qty <= 0:
+                blocked.append(f"{sym} size rounded to zero")
+                continue
+            reason = self.risk.check_order(
+                sym, qty, "buy", sig["entry"], account, book,
+                stop=sig["stop"], rules=rules, day_pnl=day_pnl)
+            if reason:
+                blocked.append(f"{sym}: {reason}")
+                log("crypto_blocked", symbol=sym, qty=qty, side="buy", why=reason)
+                continue
+            if self.paused or self.risk.halted_reason:
+                break
+            try:
+                result = self.broker.crypto_market_order(sym, qty, "buy")
+            except Exception as exc:
+                log("crypto_error", error=f"{sym} buy {qty}: {exc}")
+                blocked.append(f"{sym} order failed")
+                continue
+            if not order_filled(result):
+                blocked.append(f"{sym} not filled")
+                continue
+            filled = float(result.get("filled_qty") or 0) or qty
+            plan = {
+                "entry": float(sig["entry"]), "stop": float(sig["stop"]),
+                "initial_stop": float(sig["stop"]),
+                "initial_risk": max(float(sig["entry"]) - float(sig["stop"]), 0),
+                "target": float(sig["target"]), "peak": float(sig["entry"]),
+                "qty": filled, "resting_stop": None,
+                "setup": sig["setup"], "quality": sig["quality"],
+            }
+            self.risk.record_open(sym, plan)
+            held.add(sym)
+            opened += 1
+            kind = "crypto_fallback" if was_flat else "crypto_trade"
+            log(kind, symbol=sym, qty=filled, side="buy", price=sig["entry"],
+                stop=sig["stop"], target=sig["target"], setup=sig["setup"],
+                quality=sig["quality"], reason=sig["why"])
+            was_flat = False
+            notional = filled * float(sig["entry"])
+            account["buying_power"] = float(account.get("buying_power") or 0) - notional
+            book.append({
+                "symbol": sym, "qty": filled, "side": "long", "asset_class": "crypto",
+                "market_value": notional, "price": sig["entry"], "avg_entry": sig["entry"],
+                "unrealized_pnl": 0,
+            })
+        if opened:
+            return opened, f"opened {opened}"
+        if blocked:
+            why = "; ".join(blocked[:4])
+            log("crypto_declined", why=why)
+            return 0, why
+        return 0, "no new name passed the book"
+
+    def _rules(self, symbol):
+        try:
+            return self.broker.crypto_asset_rules(symbol)
+        except Exception:
+            return {"tradable": True, "min_notional": config.CRYPTO_MIN_NOTIONAL,
+                    "min_order_size": None, "min_trade_increment": None,
+                    "price_increment": None}
+
+    def _sync_protection(self, positions, quotes):
+        """Rest or replace the GTC stop-limit so a crash between cycles is still protected."""
+        from agent import log
+
+        for pos in positions:
+            sym = normalize_crypto_symbol(pos.get("symbol"))
+            plan = self.risk.plans.get(sym)
+            if not plan:
+                continue
+            qty = abs(float(pos.get("qty") or plan.get("qty") or 0))
+            if qty <= 0:
+                continue
+            rules = self._rules(sym)
+            stop, limit = crypto_market.stop_limit_prices(plan["stop"], rules.get("price_increment"))
+            plan["stop"] = stop
+            resting = plan.get("resting_stop")
+            if resting is not None and abs(float(resting) - stop) <= max(stop * 0.0005, 1e-8):
+                continue
+            try:
+                self.broker.cancel_crypto_orders(sym)
+                self.broker.crypto_stop_limit(sym, qty, stop, limit)
+            except Exception as exc:
+                # The software stop still fires next cycle. Don't fail the loop.
+                log("crypto_error", error=f"{sym} stop-limit not resting: {exc}")
+                plan["resting_stop"] = None
+                continue
+            plan["resting_stop"] = stop
+
+    def flatten(self, why="manual"):
+        from agent import log
+
+        positions = _crypto_positions(self.broker.positions())
+        for pos in positions:
+            sym = normalize_crypto_symbol(pos.get("symbol"))
+            try:
+                self.broker.close_crypto_position(sym)
+            except Exception as exc:
+                log("crypto_error", error=f"{sym} flatten failed: {exc}")
+                continue
+            entry = float(pos.get("avg_entry") or 0)
+            price = float(pos.get("price") or entry)
+            qty = abs(float(pos.get("qty") or 0))
+            self.risk.record_close(sym, (price - entry) * qty)
+        self.risk.clear_plans()
+        log("crypto_flatten", why=why, count=len(positions))
+        self.risk.save()
+
+    def pause(self, why="manual"):
+        from agent import log
+
+        self.paused = True
+        self.risk.paused = True
+        self.risk.save()
+        log("crypto_paused", why=why)
+
+    def resume(self):
+        from agent import log
+
+        self.paused = False
+        self.risk.paused = False
+        self.risk.save()
+        log("crypto_resume", why="operator")
+
+    def status(self):
+        if not config.CRYPTO_ENABLED:
+            state = "disabled"
+        elif self.risk.halted_reason:
+            state = "halted"
+        elif self.paused:
+            state = "paused"
+        else:
+            state = "running"
+        return {
+            "enabled": bool(config.CRYPTO_ENABLED),
+            "running": state == "running",
+            "status": state,
+            "session": "24/7",
+            "cycle_minutes": config.CRYPTO_CYCLE_MINUTES,
+            "watchlist": list(config.CRYPTO_WATCHLIST),
+            "trades_today": self.risk.trades_today,
+            "max_trades": config.CRYPTO_MAX_TRADES_PER_DAY,
+            "halted_reason": self.risk.halted_reason,
+            "paused": self.paused,
+            "day": self.risk.day.isoformat() if self.risk.day else None,
+            "day_pnl": self.day_pnl,
+            "day_pnl_pct": self.day_pnl_pct,
+            "last": self.last,
+            "plans": self.risk.plans,
+            "limits": {
+                "max_position_pct": config.CRYPTO_MAX_POSITION_PCT,
+                "max_positions": config.CRYPTO_MAX_OPEN_POSITIONS,
+                "gross_pct": config.CRYPTO_MAX_GROSS_EXPOSURE_PCT,
+                "max_trades": config.CRYPTO_MAX_TRADES_PER_DAY,
+                "daily_loss_pct": config.CRYPTO_DAILY_LOSS_LIMIT_PCT,
+                "entries_per_cycle": config.CRYPTO_ENTRIES_PER_CYCLE,
+                "min_notional": config.CRYPTO_MIN_NOTIONAL,
+            },
+        }
+
+    def run(self, sleep=time.sleep):
+        from agent import log
+
+        if not config.CRYPTO_ENABLED:
+            log("crypto_disabled", why="CRYPTO_ENABLED is off")
+            return
+        log("crypto_start", mode="LIVE" if config.LIVE else "PAPER",
+            watchlist=config.CRYPTO_WATCHLIST, cycle_minutes=config.CRYPTO_CYCLE_MINUTES,
+            aggression=config.AGGRESSION)
+        while True:
+            try:
+                delay = self.step()
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                log("crypto_error", error=str(exc))
+                delay = max(int(config.CRYPTO_CYCLE_MINUTES or 1), 1) * 60
+            sleep(delay)
+
+
+if __name__ == "__main__":
+    from broker import Broker
+
+    if not (config.ALPACA_KEY and config.ALPACA_SECRET):
+        raise SystemExit("Missing Alpaca keys. Copy .env.example to .env and fill it in.")
+    if not config.CRYPTO_ENABLED:
+        raise SystemExit("CRYPTO_ENABLED is off.")
+    try:
+        CryptoTrader(Broker()).run()
+    except KeyboardInterrupt:
+        print("\nCrypto loop stopped. Open crypto positions are left as they are.")
