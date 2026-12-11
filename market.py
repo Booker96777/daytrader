@@ -13,16 +13,39 @@ RTH_CLOSE = time(16, 0)
 
 
 def _as_et(ts):
+    if isinstance(ts, str):
+        ts = datetime.fromisoformat(ts)
+    if not isinstance(ts, datetime):
+        raise TypeError(f"expected a timestamp, got {type(ts).__name__}")
     if ts.tzinfo is None:
         raise ValueError("bar timestamps must be timezone-aware")
     return ts.astimezone(ET)
+
+
+def _clock_time(value):
+    """datetime.time from a time, a datetime, or 'HH:MM' / ISO text.
+
+    Clock comparisons have to see two times. A raw string on either side
+    raises TypeError ('<' not supported between datetime.time and str).
+    """
+    if isinstance(value, datetime):
+        return value.time()
+    if isinstance(value, time):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if "T" in text or len(text) > 8:
+            return _as_et(text).time()
+        hour, minute, *_rest = text.split(":")
+        return time(int(hour), int(minute))
+    raise TypeError(f"expected a clock time, got {type(value).__name__}")
 
 
 def _or_end(minutes):
     """Clock time when the opening range finishes. 9:30 plus `minutes`."""
     minutes = max(int(minutes or 30), 1)
     end = datetime(2000, 1, 1, 9, 30) + timedelta(minutes=minutes)
-    if end.time() > RTH_CLOSE:
+    if _clock_time(end) > _clock_time(RTH_CLOSE):
         return RTH_CLOSE
     return end.time()
 
@@ -32,7 +55,7 @@ def rth_by_day(bars):
     grouped = {}
     for b in bars:
         t = _as_et(b["t"])
-        if not (RTH_OPEN <= t.time() < RTH_CLOSE):
+        if not (_clock_time(RTH_OPEN) <= _clock_time(t) < _clock_time(RTH_CLOSE)):
             continue
         grouped.setdefault(t.date(), []).append(b)
     return grouped
@@ -55,8 +78,8 @@ def vwap(bars):
 
 def opening_range(bars, minutes=30):
     """High and low of the first `minutes` of the regular session. Default is 30."""
-    end = _or_end(minutes)
-    window = [b for b in bars if RTH_OPEN <= _as_et(b["t"]).time() < end]
+    end = _clock_time(_or_end(minutes))
+    window = [b for b in bars if _clock_time(RTH_OPEN) <= _clock_time(_as_et(b["t"])) < end]
     if not window:
         return None, None
     return max(float(b["h"]) for b in window), min(float(b["l"]) for b in window)
@@ -113,7 +136,7 @@ def summarize(bars, quote=None, now=None, opening_range_minutes=30):
         "bid": bid, "ask": ask,
         "vwap": None, "vwap_dist_pct": None,
         "or_high": None, "or_low": None,
-        "or_complete": now_et.time() >= or_end,
+        "or_complete": _clock_time(now_et) >= _clock_time(or_end),
         "or_minutes": int(opening_range_minutes or 30),
         "change_pct": None, "day_high": None, "day_low": None,
         "extension_atr": None, "rel_volume": None, "closes": [],
@@ -403,7 +426,7 @@ def signals_for(symbol, bars, summary, params=None, now=None):
 def _in_gap_window(now, minutes):
     now_et = _as_et(now)
     end = datetime(2000, 1, 1, 9, 30) + timedelta(minutes=int(minutes))
-    return RTH_OPEN <= now_et.time() < end.time()
+    return _clock_time(RTH_OPEN) <= _clock_time(now_et) < _clock_time(end)
 
 
 def rank_signals(rows, params=None, now=None, limit=None):

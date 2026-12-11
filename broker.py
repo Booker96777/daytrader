@@ -5,8 +5,10 @@ SDK allows crypto order types market, limit, and stop_limit only, order class
 simple only, and time-in-force gtc or ioc. Market crypto orders are IOC.
 Protective stops are a GTC stop-limit plus a software check every crypto cycle.
 """
+import json
 import threading
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from urllib.parse import quote
 
 from alpaca.trading.client import TradingClient
@@ -28,6 +30,118 @@ import config
 import crypto_market
 import market
 
+TICK = Decimal("0.01")
+
+
+def _pennies(value, rounding):
+    """Dollar amount snapped to a cent in `rounding` direction."""
+    amount = (Decimal(str(value)) / TICK).to_integral_value(rounding=rounding) * TICK
+    return Decimal(format(amount, ".2f"))
+
+
+def penny_stop(order_side, stop):
+    """Penny stop rounded away from the fill so it stays protective.
+
+    `order_side` is the stop order's side: sell protects a long and rounds
+    down, buy protects a short and rounds up. Half-up rounding can land a
+    long stop on the wrong side of Alpaca's one-cent rule.
+    """
+    rounding = ROUND_FLOOR if order_side == "sell" else ROUND_CEILING
+    return float(_pennies(stop, rounding))
+
+
+def fit_stop(side, stop, bid=None, ask=None):
+    """Stop that Alpaca will accept against the live quote, or a reason to block.
+
+    A buy market order is expected to fill at the ask, a sell at the bid. The
+    bracket stop has to be at least one cent beyond that price. A stop already
+    on the safe side is kept (rounded away from the market). A stop that misses
+    the rule by at most one cent is nudged onto the valid tick. A stop the
+    market has already traded through is an invalidated setup: return a reason
+    and do not send the order.
+    """
+    if side not in ("buy", "sell"):
+        return None, "Side must be buy or sell."
+    try:
+        raw = Decimal(str(stop))
+    except (ArithmeticError, TypeError, ValueError):
+        return None, "Stop price must be a number."
+    quoted = ask if side == "buy" else bid
+    if quoted is None:
+        return None, "No live quote to validate the stop against."
+    try:
+        ref = _pennies(quoted, ROUND_HALF_UP)
+    except (ArithmeticError, TypeError, ValueError):
+        return None, "No live quote to validate the stop against."
+    # The stop order itself is the opposite of the entry side.
+    exit_side = "sell" if side == "buy" else "buy"
+    candidate = _pennies(raw, ROUND_FLOOR if exit_side == "sell" else ROUND_CEILING)
+    if side == "buy":
+        limit = ref - TICK
+        if candidate <= limit:
+            return float(candidate), None
+        if candidate - limit <= TICK:
+            return float(limit), None
+        return None, (
+            f"Long stop {candidate:.2f} is not at least 0.01 below the live ask {ref:.2f}. "
+            "Setup invalidated by the live quote."
+        )
+    limit = ref + TICK
+    if candidate >= limit:
+        return float(candidate), None
+    if limit - candidate <= TICK:
+        return float(limit), None
+    return None, (
+        f"Short stop {candidate:.2f} is not at least 0.01 above the live bid {ref:.2f}. "
+        "Setup invalidated by the live quote."
+    )
+
+
+def _error_body(exc):
+    text = str(exc).strip()
+    try:
+        body = json.loads(text)
+        if isinstance(body, dict):
+            return body
+    except json.JSONDecodeError:
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        try:
+            body = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            return None
+        if isinstance(body, dict):
+            return body
+    return None
+
+
+def held_for_orders(exc):
+    """True when Alpaca rejected the order because a resting order holds the shares."""
+    body = _error_body(exc)
+    if body and str(body.get("code")) == "40310000":
+        return True
+    text = str(exc)
+    return "held_for_orders" in text or "insufficient qty available" in text
+
+
+def stop_rejection_base(exc):
+    """Alpaca's expected fill when it rejects a bracket stop, or None."""
+    body = _error_body(exc)
+    if not body:
+        return None
+    message = str(body.get("message") or "")
+    if str(body.get("code")) != "42210000" and "stop_loss.stop_price" not in message:
+        return None
+    raw = body.get("base_price")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 # Equity and crypto loops each hold a Broker, and both submit orders. The lock
 # is process-wide so a kill switch can't race a crypto entry.
 _MUTATION = threading.RLock()
@@ -43,8 +157,9 @@ def build_order_request(symbol, qty, side, stop=None, intent="open"):
     kwargs = dict(symbol=symbol, qty=qty, side=side_enum, time_in_force=TimeInForce.DAY,
                   position_intent=pos_intent)
     if stop is not None and intent == "open":
+        exit_side = "sell" if side == "buy" else "buy"
         kwargs["order_class"] = OrderClass.OTO
-        kwargs["stop_loss"] = StopLossRequest(stop_price=round(float(stop), 2))
+        kwargs["stop_loss"] = StopLossRequest(stop_price=penny_stop(exit_side, stop))
     return MarketOrderRequest(**kwargs)
 
 
@@ -54,7 +169,7 @@ def build_stop_request(symbol, qty, side, stop):
         symbol=symbol, qty=qty,
         side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
         time_in_force=TimeInForce.DAY,
-        stop_price=round(float(stop), 2),
+        stop_price=penny_stop(side, stop),
         position_intent=PositionIntent.BUY_TO_CLOSE if side == "buy" else PositionIntent.SELL_TO_CLOSE,
     )
 
@@ -287,25 +402,101 @@ class Broker:
             o = self.trading.submit_order(build_stop_request(symbol, qty, side, stop))
         return {"order_id": str(o.id), "status": str(o.status.value)}
 
-    def cancel_open_orders(self, symbol):
-        """Cancel resting orders on one symbol so an exit can't fill twice (stop + market)."""
-        orders = self.trading.get_orders(GetOrdersRequest(
-            status=QueryOrderStatus.OPEN, symbols=[symbol], nested=False, limit=50))
-        for o in orders or []:
+    def _open_order_list(self, symbol=None):
+        """Open orders, including nested stop legs of a filled OTO parent."""
+        found = []
+        for nested in (False, True):
             try:
-                self.trading.cancel_order_by_id(o.id)
+                params = {
+                    "status": QueryOrderStatus.OPEN,
+                    "nested": nested,
+                    "limit": 50 if symbol else 500,
+                }
+                if symbol is not None:
+                    params["symbols"] = [symbol]
+                batch = self.trading.get_orders(GetOrdersRequest(**params))
+            except Exception:
+                continue
+            found.extend(batch or [])
+        return found
+
+    @staticmethod
+    def _child_orders(order):
+        if isinstance(order, dict):
+            return list(order.get("legs") or [])
+        return list(getattr(order, "legs", None) or [])
+
+    @staticmethod
+    def _order_id(order):
+        if isinstance(order, dict):
+            return order.get("id")
+        return getattr(order, "id", None)
+
+    def _cancel_orders(self, orders):
+        seen = set()
+        pending = list(orders or [])
+        while pending:
+            order = pending.pop()
+            pending.extend(self._child_orders(order))
+            oid = self._order_id(order)
+            if oid is None or oid in seen:
+                continue
+            seen.add(oid)
+            try:
+                self.trading.cancel_order_by_id(oid)
             except Exception:
                 pass
 
-    def close_position(self, symbol):
-        """Flatten one symbol, long or short. Cancels a resting stop first."""
+    def cancel_open_orders(self, symbol):
+        """Cancel resting orders on one symbol so an exit can't fill twice (stop + market)."""
+        self._cancel_orders(self._open_order_list(symbol.upper()))
+
+    def _delete_position(self, symbol, qty=None):
+        """Close via the positions API. cancel_orders releases shares a stop is holding.
+
+        alpaca-py's ClosePositionRequest drops cancel_orders, so the flag is sent
+        on the DELETE query string, which is what the REST API actually honors.
+        """
+        params = {"cancel_orders": True}
+        if qty is not None:
+            params["qty"] = str(int(qty))
+        return self.trading.delete(f"/positions/{symbol}", params)
+
+    @staticmethod
+    def _order_ack(raw):
+        if isinstance(raw, dict):
+            status = raw.get("status", "submitted")
+            return {"order_id": str(raw.get("id", "close-position")), "status": str(status)}
+        if raw is None:
+            return {"order_id": "close-position", "status": "submitted"}
+        status = getattr(raw, "status", "submitted")
+        status = getattr(status, "value", status)
+        return {"order_id": str(getattr(raw, "id", "close-position")), "status": str(status)}
+
+    def close_position(self, symbol, qty=None):
+        """Flatten one symbol, or `qty` shares of it. Cancels a resting stop first.
+
+        The positions DELETE with cancel_orders=true is what frees shares a
+        stop still holds. If that delete still reports the shares as held,
+        cancel again and retry once. Crypto closes go through close_crypto_position
+        so a slash in BTC/USD is URL-encoded.
+        """
+        symbol = symbol.upper()
         with _MUTATION:
             self.cancel_open_orders(symbol)
-            self.trading.close_position(symbol)
+            try:
+                raw = self._delete_position(symbol, qty)
+            except Exception as e:
+                if not held_for_orders(e):
+                    raise
+                self.cancel_open_orders(symbol)
+                raw = self._delete_position(symbol, qty)
+            return self._order_ack(raw)
 
     def close_all(self):
-        """Flatten every position, equities and crypto. Open orders are cancelled."""
+        """Flatten every position, equities and crypto. Resting stops are cancelled first."""
         with _MUTATION:
+            self._cancel_orders(self._open_order_list())
             self.trading.close_all_positions(cancel_orders=True)
 
     def close_equities(self):

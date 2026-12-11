@@ -5,7 +5,14 @@ Longs and shorts share the same size, exposure, trade-count, and daily-loss limi
 Opening a short also needs a stop above the market, an easy-to-borrow symbol, and a
 margin account that can actually short.
 """
+from decimal import Decimal, ROUND_HALF_UP
+
 import config
+
+
+def _cents(value):
+    """Nearest cent as an int, so stop checks don't depend on binary floats."""
+    return int((Decimal(str(value)) / Decimal("0.01")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def signed_qty(pos):
@@ -208,20 +215,27 @@ class RiskManager:
     def _check_stop(self, side, price, qty, stop, account):
         """Stops are required on every new long and every new short, on the correct side.
 
-        Dollar risk if the stop fills has to fit in what's left of the daily loss budget,
-        measured from the start-of-day equity the same way the daily halt is.
+        Alpaca rejects a bracket stop that is not at least one cent beyond the
+        expected fill (ask for a buy, bid for a sell). Dollar risk if the stop
+        fills has to fit in what's left of the daily loss budget, measured from
+        the start-of-day equity the same way the daily halt is.
         """
         if stop is None or stop == "":
             return ("A stop price is required when opening or adding. "
                     "Long stops go below entry; short stops go above.")
         try:
-            stop = round(float(stop), 2)
-        except (TypeError, ValueError):
+            stop_cents = _cents(stop)
+            price_cents = _cents(price)
+        except (ArithmeticError, TypeError, ValueError):
             return "Stop price must be a number."
-        if side == "buy" and not stop < price:
-            return f"Long stop must be below the entry ({price:.2f}); got {stop:.2f}."
-        if side == "sell" and not stop > price:
-            return f"Short stop must be above the entry ({price:.2f}); got {stop:.2f}."
+        stop = stop_cents / 100
+        price = price_cents / 100
+        if side == "buy" and stop_cents > price_cents - 1:
+            return (f"Long stop must be below the entry ({price:.2f}) by at least 0.01; "
+                    f"got {stop:.2f}.")
+        if side == "sell" and stop_cents < price_cents + 1:
+            return (f"Short stop must be above the entry ({price:.2f}) by at least 0.01; "
+                    f"got {stop:.2f}.")
         start = float(account["equity"]) - float(account.get("day_pnl") or 0)
         room = start * config.DAILY_LOSS_LIMIT_PCT / 100 + float(account.get("day_pnl") or 0)
         risk = abs(price - stop) * qty

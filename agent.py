@@ -10,7 +10,7 @@ import anthropic
 
 import config
 import market
-from broker import Broker
+from broker import Broker, fit_stop, held_for_orders, stop_rejection_base
 from clocks import as_time
 from risk import RiskManager, order_intent, shares_for, signed_qty
 
@@ -82,6 +82,17 @@ TOOLS = [
 ]
 
 
+def _as_dt(value):
+    """Timezone-aware datetime. ISO strings are accepted so a clock can't crash a compare."""
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        dt = datetime.fromisoformat(str(value))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def log(kind, **data):
     entry = {"ts": datetime.now().isoformat(timespec="seconds"), "type": kind, **data}
     line = json.dumps(entry) + "\n"
@@ -135,39 +146,31 @@ class Trader:
     def place_order(self, args):
         symbol, qty, side = args["symbol"].upper(), args["qty"], args["side"]
         stop, target = args.get("stop"), args.get("target")
-        q = self.broker.quote(symbol)
-        price = (q.get("ask") if side == "buy" else q.get("bid")) if q else None
-        if not price:
-            return {"blocked": "No live quote available right now."}
         acct, pos = self.broker.account(), self.broker.positions()
         held_pos = next((p for p in pos if p["symbol"] == symbol), None)
         held = signed_qty(held_pos)
-        opening_short = False
         try:
-            opening_short = side == "sell" and order_intent(side, held, qty) == "open"
+            intent = order_intent(side, held, qty)
         except (TypeError, ValueError):
-            opening_short = False
+            intent = None
         asset = None
-        if opening_short:
+        if intent == "open" and side == "sell":
             try:
                 asset = self.broker.asset_info(symbol)
             except Exception as e:
                 asset = {"error": str(e)}
-        reason = self.risk.check_order(symbol, qty, side, price, acct, pos, stop=stop, asset=asset)
-        if reason:
-            log("blocked", symbol=symbol, qty=qty, side=side, why=reason)
-            return {"blocked": reason}
-        intent = order_intent(side, held, qty)
-        try:
-            if intent == "close":
-                result = self._submit_close(symbol, qty, side, held)
-            else:
-                result = self.broker.market_order(symbol, qty, side, stop=stop, intent="open")
-                if stop is not None:
-                    self.risk.record_stop(symbol, stop)
-        except Exception as e:
-            log("error", error=f"{symbol} {side} {qty}: {e}")
-            return {"error": str(e)}
+        if intent == "close":
+            outcome = self._submit_close_order(symbol, qty, side, held, stop, acct, pos, asset)
+        else:
+            try:
+                outcome = self._submit_open(symbol, qty, side, stop, acct, pos, asset)
+            except Exception as e:
+                log("error", error=f"{symbol} {side} {qty}: {e}")
+                return {"error": str(e)}
+        if not outcome.get("ok"):
+            return outcome
+        result, stop, price = outcome["result"], outcome["stop"], outcome["price"]
+        intent = outcome["intent"]
         if intent == "open":
             self.risk.record_trade()
             self._opened_this_cycle = True
@@ -175,26 +178,119 @@ class Trader:
             intent=intent, reason=args.get("reason", ""), **result)
         return {"submitted": True, "approx_price": price, "intent": intent, **result}
 
-    def _submit_close(self, symbol, qty, side, held):
-        """Cover a short or sell a long. Cancels the resting stop so it can't fill too.
+    def _quote_price(self, symbol, side):
+        q = self.broker.quote(symbol) or {}
+        price = q.get("ask") if side == "buy" else q.get("bid")
+        return q, price
 
-        If the exit itself fails, the previous stop is put back on the full size.
-        A partial exit re-arms the stop for whatever is still open.
+    def _blocked(self, symbol, qty, side, why):
+        log("blocked", symbol=symbol, qty=qty, side=side, why=why)
+        return {"blocked": why}
+
+    def _submit_close_order(self, symbol, qty, side, held, stop, acct, pos, asset):
+        _q, price = self._quote_price(symbol, side)
+        if not price:
+            return self._blocked(symbol, qty, side, "No live quote available right now.")
+        reason = self.risk.check_order(symbol, qty, side, price, acct, pos, stop=stop, asset=asset)
+        if reason:
+            return self._blocked(symbol, qty, side, reason)
+        try:
+            result = self._submit_close(symbol, qty, side, held)
+        except Exception as e:
+            if held_for_orders(e):
+                log("error", error=(
+                    f"{symbol} {side} {qty}: close failed because a resting order holds the shares: {e}"
+                ))
+            else:
+                log("error", error=f"{symbol} {side} {qty}: {e}")
+            return {"error": str(e)}
+        return {"ok": True, "result": result, "stop": stop, "price": price, "intent": "close"}
+
+    def _submit_open(self, symbol, qty, side, stop, acct, pos, asset):
+        """Open only after the stop is on the safe side of a fresh quote.
+
+        Account and asset lookups happen before the quote so the check is as
+        close as possible to the submit. If Alpaca still rejects the stop
+        against its own base price, nudge by at most one cent or block.
+        """
+        q, price = self._quote_price(symbol, side)
+        if not price:
+            return self._blocked(symbol, qty, side, "No live quote available right now.")
+        if side in ("buy", "sell") and stop not in (None, ""):
+            fitted, why = fit_stop(side, stop, q.get("bid"), q.get("ask"))
+            if why:
+                return self._blocked(symbol, qty, side, why)
+            stop = fitted
+        reason = self.risk.check_order(symbol, qty, side, price, acct, pos, stop=stop, asset=asset)
+        if reason:
+            return self._blocked(symbol, qty, side, reason)
+        try:
+            result = self.broker.market_order(symbol, qty, side, stop=stop, intent="open")
+        except Exception as e:
+            recovered = self._recover_rejected_stop(
+                e, symbol, qty, side, stop, acct, pos, asset)
+            if recovered is None:
+                raise
+            if not recovered.get("ok"):
+                return recovered
+            result, stop, price = recovered["result"], recovered["stop"], recovered["price"]
+        if stop is not None:
+            self.risk.record_stop(symbol, stop)
+        return {"ok": True, "result": result, "stop": stop, "price": price, "intent": "open"}
+
+    def _recover_rejected_stop(self, exc, symbol, qty, side, stop, acct, pos, asset):
+        """One retry when Alpaca's base price is a tick through the stop we sent."""
+        base = stop_rejection_base(exc)
+        if base is None or stop in (None, ""):
+            return None
+        bid = base if side == "sell" else None
+        ask = base if side == "buy" else None
+        fitted, why = fit_stop(side, stop, bid, ask)
+        if fitted is None or abs(float(fitted) - float(stop)) <= 1e-9:
+            why = why or (
+                f"Stop {float(stop):.2f} was rejected against the live price {base:.2f}. "
+                "Setup invalidated by the live quote."
+            )
+            return self._blocked(symbol, qty, side, why)
+        reason = self.risk.check_order(symbol, qty, side, base, acct, pos, stop=fitted, asset=asset)
+        if reason:
+            return self._blocked(symbol, qty, side, reason)
+        try:
+            result = self.broker.market_order(symbol, qty, side, stop=fitted, intent="open")
+        except Exception as retry_error:
+            again = stop_rejection_base(retry_error)
+            if again is None:
+                raise
+            _fitted, why = fit_stop(
+                side, fitted, again if side == "sell" else None, again if side == "buy" else None)
+            why = why or (
+                f"Stop {float(fitted):.2f} was rejected against the live price {again:.2f}. "
+                "Setup invalidated by the live quote."
+            )
+            return self._blocked(symbol, qty, side, why)
+        return {"ok": True, "result": result, "stop": fitted, "price": base}
+
+    def _submit_close(self, symbol, qty, _side, held):
+        """Cover a short or sell a long. The close cancels the resting stop first.
+
+        A partial exit re-arms the stop for whatever is still open. If the close
+        itself fails because a resting order still holds the shares, the old
+        stop is still there: do not stack another one or call the position naked.
+        Any other failure puts the previous stop back on the full size.
         """
         stop = self.risk.stops.get(symbol)
-        self.broker.cancel_open_orders(symbol)
         remaining = abs(held) - float(qty)
+        full = remaining <= 1e-6
         try:
-            if remaining <= 1e-6:
-                self.broker.close_position(symbol)
-                self.risk.clear_stop(symbol)
-                return {"order_id": "close-position", "status": "submitted"}
-            result = self.broker.market_order(symbol, qty, side, intent="close")
-        except Exception:
-            self._rearm_stop(symbol, held, stop)
+            result = self.broker.close_position(symbol, qty=None if full else qty)
+        except Exception as e:
+            if not held_for_orders(e):
+                self._rearm_stop(symbol, held, stop)
             raise
-        if remaining > 0:
-            self._rearm_stop(symbol, remaining if held > 0 else -remaining, stop)
+        if full:
+            self.risk.clear_stop(symbol)
+            return result
+        self._rearm_stop(symbol, remaining if held > 0 else -remaining, stop)
         return result
 
     def _rearm_stop(self, symbol, held, stop):
@@ -204,7 +300,12 @@ class Trader:
         try:
             self.broker.stop_order(symbol, int(round(abs(held))), exit_side, stop)
         except Exception as e:
-            log("error", error=f"{symbol} is open without a stop: {e}")
+            if held_for_orders(e):
+                log("error", error=(
+                    f"{symbol} stop was not replaced; a resting order still holds the shares: {e}"
+                ))
+            else:
+                log("error", error=f"{symbol} is open without a stop: {e}")
 
     def _context(self, account):
         """One batched pass over the watchlist. Failures are reported, not fatal."""
@@ -233,10 +334,8 @@ class Trader:
     def _clock_et(self, clock):
         raw = clock.get("_now_dt")
         if raw is None:
-            raw = datetime.fromisoformat(clock["now"])
-        if raw.tzinfo is None:
-            raw = raw.replace(tzinfo=timezone.utc)
-        return raw.astimezone(_ET)
+            raw = clock["now"]
+        return _as_dt(raw).astimezone(_ET)
 
     def _flat(self):
         return not any(abs(signed_qty(p)) > 0 for p in self.broker.positions())
@@ -352,13 +451,15 @@ class Trader:
     # ---- main loop ------------------------------------------------------
     def step(self, clock):
         """One pass of the session loop. Returns how many seconds to sleep."""
-        self.risk.new_day(clock["_now_dt"].date())
+        now = _as_dt(clock.get("_now_dt") or clock["now"])
+        self.risk.new_day(now.date())
         if not clock["is_open"]:
             if self.recent:
                 self.recent, self.notes = [], "No open plans yet."
             log("waiting", next_open=clock["next_open"])
             return 300
-        to_close = clock["_next_close_dt"] - clock["_now_dt"]
+        close = _as_dt(clock.get("_next_close_dt") or clock["next_close"])
+        to_close = close - now
         if to_close <= timedelta(minutes=config.FLATTEN_MINUTES_BEFORE_CLOSE):
             self._flatten_equities("end of day")
             return 60

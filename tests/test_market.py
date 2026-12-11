@@ -1,9 +1,9 @@
 """VWAP and the opening range are computed from regular-hours bars only."""
 import unittest
-from datetime import datetime
+from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
-from market import format_snapshot, opening_range, summarize, vwap
+from market import _clock_time, format_snapshot, opening_range, summarize, vwap
 
 ET = ZoneInfo("America/New_York")
 
@@ -75,6 +75,14 @@ class MarketTests(unittest.TestCase):
     def test_naive_timestamps_are_rejected(self):
         with self.assertRaises(ValueError):
             opening_range([bar(datetime(2026, 12, 10, 9, 30), 1, 1, 1, 1)])
+
+    def test_clock_comparisons_accept_text_and_iso_timestamps(self):
+        self.assertLess(_clock_time(time(9, 30)), _clock_time("10:30"))
+        self.assertLess(_clock_time("15:50"), _clock_time(time(16, 0)))
+        # 14:30 UTC is 09:30 ET, inside a 5-minute opening range.
+        high, low = opening_range(
+            [bar("2026-12-10T14:30:00+00:00", 8, 10, 8, 9, 100)], minutes=5)
+        self.assertEqual((high, low), (10, 8))
 
 
 if __name__ == "__main__":

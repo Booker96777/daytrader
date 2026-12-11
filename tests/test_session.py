@@ -1,4 +1,5 @@
 """End-of-day and daily-loss exits flatten shorts, and a short entry carries a stop."""
+import json
 import unittest
 from datetime import datetime, time, timedelta, timezone
 from unittest.mock import patch
@@ -60,8 +61,9 @@ class FakeBroker:
     def cancel_open_orders(self, symbol):
         self.events.append(("cancel", symbol))
 
-    def close_position(self, symbol):
-        self.events.append(("close", symbol))
+    def close_position(self, symbol, qty=None):
+        self.events.append(("close", symbol, qty))
+        return {"order_id": "close-position", "status": "submitted"}
 
     def stop_order(self, symbol, qty, side, stop):
         self.events.append(("stop", symbol, qty, side, stop))
@@ -153,7 +155,7 @@ class SessionTests(_Book):
         out = trader.place_order({"symbol": "SPY", "qty": 10, "side": "buy", "reason": "target"})
         self.assertTrue(out["submitted"])
         self.assertEqual(out["intent"], "close")
-        self.assertEqual(broker.events, [("cancel", "SPY"), ("close", "SPY")])
+        self.assertEqual(broker.events, [("close", "SPY", None)])
         self.assertNotIn("SPY", trader.risk.stops)
         self.assertEqual(trader.risk.trades_today, 0)
 
@@ -164,8 +166,7 @@ class SessionTests(_Book):
         trader.risk.record_stop("SPY", 105)
         trader.place_order({"symbol": "SPY", "qty": 4, "side": "buy", "reason": "scale out"})
         self.assertEqual(broker.events, [
-            ("cancel", "SPY"),
-            ("market", "SPY", 4, "buy", None, "close"),
+            ("close", "SPY", 4),
             ("stop", "SPY", 6, "buy", 105),
         ])
 
@@ -202,7 +203,10 @@ class SessionTests(_Book):
         self.assertEqual(opened.side, OrderSide.SELL)
         self.assertEqual(opened.order_class, OrderClass.OTO)
         self.assertEqual(opened.position_intent, PositionIntent.SELL_TO_OPEN)
+        # Short stops round up, away from the bid, so a half cent can't fail the one-cent rule.
         self.assertEqual(opened.stop_loss.stop_price, 110.13)
+        long_stop = build_order_request("SPY", 10, "buy", stop=110.126, intent="open")
+        self.assertEqual(long_stop.stop_loss.stop_price, 110.12)
 
         cover = build_order_request("SPY", 10, "buy", intent="close")
         self.assertNotEqual(cover.order_class, OrderClass.OTO)
@@ -306,6 +310,266 @@ class FallbackTests(_Book):
             trader._maybe_fallback({"_now_dt": now, "now": now.isoformat()},
                                    [_signal("QQQ", "long", 80, 99)])
         self.assertEqual(broker.events[0][2], 100)  # full 10% of a 100k book at $100
+
+
+HELD = ('{"available":"0","code":40310000,"existing_qty":"3","held_for_orders":"3",'
+        '"message":"insufficient qty available for order (requested: 3, available: 0)"}')
+
+
+class ClockAndFlattenTests(_Book):
+    def test_text_fallback_time_does_not_crash_a_declined_cycle(self):
+        # Unset FALLBACK_TIME used to stay the string "10:30", and every declined
+        # cycle died on datetime.time < str right after the declined log.
+        broker = FakeBroker([])
+        logs = []
+        now = datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc)  # 10:00 ET
+        with patch("agent.log", lambda kind, **data: logs.append((kind, data))), \
+                patch("config.FALLBACK", True), patch("config.FALLBACK_TIME", "10:30"):
+            trader = Trader(broker=broker, client=_Finish("nothing qualified"))
+            trader.cycle({"now": now.isoformat(), "next_close": "2026-12-10T21:00:00+00:00",
+                          "_now_dt": now.isoformat()})
+        self.assertTrue(any(kind == "declined" for kind, _data in logs))
+        self.assertFalse(any(kind == "error" for kind, _data in logs))
+        self.assertEqual(broker.events, [])
+
+    def test_text_fallback_time_still_enters_after_1030(self):
+        broker = FakeBroker([])
+        trader = Trader(broker=broker, client=object())
+        now = datetime(2026, 12, 10, 15, 45, tzinfo=timezone.utc)  # 10:45 ET
+        with patch("config.FALLBACK", True), patch("config.FALLBACK_TIME", "10:30"):
+            trader._maybe_fallback({"_now_dt": now.isoformat(), "now": now.isoformat()},
+                                   [_signal("QQQ", "long", 90, 99)])
+        self.assertEqual(broker.events[0][1], "QQQ")
+        self.assertEqual(broker.events[0][3], "buy")
+
+    def test_declined_cycle_still_flattens_at_the_close(self):
+        broker = FakeBroker([{"symbol": "GOOGL", "qty": -3, "side": "short", "market_value": -510}])
+        logs = []
+        midday = datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc)
+        with patch("agent.log", lambda kind, **data: logs.append((kind, data))), \
+                patch("config.FALLBACK", True), patch("config.FALLBACK_TIME", "10:30"):
+            trader = Trader(broker=broker, client=_Finish("nothing qualified"))
+            trader.cycle({"now": midday.isoformat(), "next_close": "2026-12-10T21:00:00+00:00",
+                          "_now_dt": midday.isoformat()})
+            flatten_at = datetime(2026, 12, 10, 20, 55, tzinfo=timezone.utc)  # 15:55 ET
+            delay = trader.step(clock(flatten_at, flatten_at + timedelta(minutes=5)))
+        self.assertFalse(any(kind == "error" for kind, _data in logs))
+        self.assertTrue(broker.closed)
+        self.assertEqual(delay, 60)
+
+    def test_flatten_accepts_iso_clock_strings(self):
+        broker = FakeBroker([{"symbol": "GOOGL", "qty": -3, "side": "short"}])
+        trader = Trader(broker=broker, client=object())
+        now = datetime(2026, 12, 10, 20, 55, tzinfo=timezone.utc)
+        close = now + timedelta(minutes=5)
+        raw = {"is_open": True, "now": now.isoformat(), "next_close": close.isoformat(),
+               "next_open": now.isoformat(), "_now_dt": now.isoformat(),
+               "_next_close_dt": close.isoformat()}
+        delay = trader.step(raw)
+        self.assertTrue(broker.closed)
+        self.assertEqual(delay, 60)
+
+    def test_end_of_day_flatten_cancels_a_resting_stop(self):
+        # Stock flatten closes equities through close_position (cancel_orders=true)
+        # and leaves the crypto book open.
+        cancelled = []
+        deleted = []
+
+        def pos(symbol, side, qty, asset_class):
+            return type("P", (), {
+                "symbol": symbol, "side": side, "qty": qty, "asset_class": asset_class,
+                "avg_entry_price": "180", "current_price": "170",
+                "market_value": "-510", "unrealized_pl": "30", "unrealized_plpc": "0.05",
+            })()
+
+        class Trading:
+            def get_all_positions(self):
+                return [
+                    pos("GOOGL", "short", "3", "us_equity"),
+                    pos("BTC/USD", "long", "0.1", "crypto"),
+                ]
+
+            def get_orders(self, _req):
+                leg = type("L", (), {"id": "stop-leg", "symbol": "GOOGL", "legs": None})()
+                return [type("O", (), {"id": "oto-parent", "symbol": "GOOGL", "legs": [leg]})()]
+
+            def cancel_order_by_id(self, oid):
+                cancelled.append(str(oid))
+
+            def delete(self, path, params=None):
+                deleted.append((path, dict(params or {})))
+                return {"id": "flat-1", "status": "accepted"}
+
+        broker = Broker.__new__(Broker)
+        broker.trading = Trading()
+        trader = Trader(broker=broker, client=object())
+        now = datetime(2026, 12, 10, 20, 55, tzinfo=timezone.utc)
+        trader.step(clock(now, now + timedelta(minutes=5)))
+        self.assertEqual(deleted, [("/positions/GOOGL", {"cancel_orders": True})])
+        self.assertCountEqual(cancelled, ["oto-parent", "stop-leg"])
+
+
+class CloseHeldSharesTests(_Book):
+    def test_cover_does_not_call_a_held_position_unprotected(self):
+        broker = FakeBroker([{"symbol": "GOOGL", "qty": -3, "side": "short",
+                              "market_value": -510, "price": 170}])
+
+        def close_position(symbol, qty=None):
+            broker.events.append(("close", symbol, qty))
+            raise RuntimeError(HELD)
+
+        broker.close_position = close_position
+        trader = Trader(broker=broker, client=object())
+        trader.risk.record_stop("GOOGL", 180)
+        logs = []
+        with patch("config.WATCHLIST", ["SPY", "QQQ", "AAPL", "GOOGL"]), \
+                patch("agent.log", lambda kind, **data: logs.append((kind, data))):
+            out = trader.place_order({"symbol": "GOOGL", "qty": 3, "side": "buy", "reason": "free a slot"})
+        self.assertIn("error", out)
+        self.assertNotIn("submitted", out)
+        blob = " ".join(json.dumps(data) for _kind, data in logs)
+        self.assertNotIn("without a stop", blob)
+        self.assertIn("resting order", blob)
+        self.assertNotIn(("stop",), [event[:1] for event in broker.events])
+        self.assertEqual(trader.risk.stops["GOOGL"], 180)
+
+    def test_close_position_sends_cancel_orders_and_retries_when_held(self):
+        calls = {"n": 0}
+        cancelled = []
+        seen = {}
+
+        class Trading:
+            def get_orders(self, _req):
+                return [type("O", (), {"id": "stop-1", "symbol": "GOOGL", "legs": None})()]
+
+            def cancel_order_by_id(self, oid):
+                cancelled.append(str(oid))
+
+            def delete(self, path, params=None):
+                calls["n"] += 1
+                seen["path"] = path
+                seen["params"] = params
+                if calls["n"] == 1:
+                    raise RuntimeError(HELD)
+                return {"id": "cover-1", "status": "accepted"}
+
+        broker = Broker.__new__(Broker)
+        broker.trading = Trading()
+        out = broker.close_position("googl", qty=3)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(seen["path"], "/positions/GOOGL")
+        self.assertEqual(seen["params"], {"cancel_orders": True, "qty": "3"})
+        self.assertIn("stop-1", cancelled)
+        self.assertEqual(out["order_id"], "cover-1")
+
+    def test_full_close_omits_qty_and_still_cancels(self):
+        seen = {}
+
+        class Trading:
+            def get_orders(self, _req):
+                return []
+
+            def cancel_order_by_id(self, _oid):
+                raise AssertionError("nothing to cancel")
+
+            def delete(self, path, params=None):
+                seen["path"] = path
+                seen["params"] = dict(params)
+                return {"id": "flat-1", "status": "accepted"}
+
+        broker = Broker.__new__(Broker)
+        broker.trading = Trading()
+        out = broker.close_position("GOOGL")
+        self.assertEqual(seen["params"], {"cancel_orders": True})
+        self.assertEqual(out["status"], "accepted")
+
+
+class StaleStopTests(_Book):
+    def test_live_quote_blocks_a_stop_the_market_has_traded_through(self):
+        broker = FakeBroker([])
+        broker.quote = lambda symbol: {"symbol": symbol, "bid": 175.51, "ask": 175.60}
+        trader = Trader(broker=broker, client=object())
+        out = trader.place_order({
+            "symbol": "SPY", "qty": 10, "side": "sell", "stop": 175.40, "target": 170,
+            "reason": "stale short stop",
+        })
+        self.assertIn("invalidated", out["blocked"])
+        self.assertIn("175.51", out["blocked"])
+        self.assertEqual(broker.events, [])
+        self.assertEqual(trader.risk.trades_today, 0)
+
+        broker.quote = lambda symbol: {"symbol": symbol, "bid": 251.80, "ask": 251.90}
+        out = trader.place_order({
+            "symbol": "QQQ", "qty": 10, "side": "buy", "stop": 251.95, "target": 260,
+            "reason": "stale long stop",
+        })
+        self.assertIn("invalidated", out["blocked"])
+        self.assertIn("251.90", out["blocked"])
+        self.assertEqual(broker.events, [])
+
+    def test_stop_one_cent_through_is_nudged_onto_the_valid_tick(self):
+        broker = FakeBroker([])
+        broker.quote = lambda symbol: {"symbol": symbol, "bid": 100.0, "ask": 100.10}
+        trader = Trader(broker=broker, client=object())
+        out = trader.place_order({
+            "symbol": "SPY", "qty": 10, "side": "buy", "stop": 100.10, "target": 102,
+            "reason": "tight long",
+        })
+        self.assertTrue(out["submitted"])
+        self.assertEqual(broker.events, [("market", "SPY", 10, "buy", 100.09, "open")])
+        self.assertEqual(trader.risk.stops["SPY"], 100.09)
+
+    def test_broker_base_price_one_tick_off_is_retried(self):
+        broker = FakeBroker([])
+        broker.quote = lambda symbol: {"symbol": symbol, "bid": 100.0, "ask": 100.20}
+        sent = []
+
+        def market_order(symbol, qty, side, stop=None, intent="open"):
+            sent.append(stop)
+            if len(sent) == 1:
+                raise RuntimeError(
+                    '{"base_price":"100.10","code":42210000,'
+                    '"message":"stop_loss.stop_price must be <= base_price - 0.01"}'
+                )
+            broker.events.append(("market", symbol, qty, side, stop, intent))
+            return {"order_id": "1", "status": "accepted"}
+
+        broker.market_order = market_order
+        trader = Trader(broker=broker, client=object())
+        out = trader.place_order({
+            "symbol": "SPY", "qty": 10, "side": "buy", "stop": 100.10, "target": 102,
+            "reason": "broker base moved a tick",
+        })
+        self.assertTrue(out["submitted"])
+        self.assertEqual(sent, [100.10, 100.09])
+        self.assertEqual(trader.risk.stops["SPY"], 100.09)
+        self.assertEqual(trader.risk.trades_today, 1)
+
+    def test_broker_base_price_through_the_stop_is_blocked_not_errored(self):
+        broker = FakeBroker([])
+        broker.quote = lambda symbol: {"symbol": symbol, "bid": 175.20, "ask": 175.30}
+        logs = []
+
+        def market_order(symbol, qty, side, stop=None, intent="open"):
+            broker.events.append(("market", symbol, qty, side, stop, intent))
+            raise RuntimeError(
+                '{"base_price":"175.51","code":42210000,'
+                '"message":"stop_loss.stop_price must be >= base_price + 0.01"}'
+            )
+
+        broker.market_order = market_order
+        trader = Trader(broker=broker, client=object())
+        with patch("agent.log", lambda kind, **data: logs.append((kind, data))):
+            out = trader.place_order({
+                "symbol": "SPY", "qty": 10, "side": "sell", "stop": 175.40, "target": 170,
+                "reason": "fast move",
+            })
+        self.assertIn("invalidated", out["blocked"])
+        self.assertNotIn("error", out)
+        self.assertEqual(len(broker.events), 1)
+        self.assertFalse(any(kind == "error" for kind, _data in logs))
+        self.assertTrue(any(kind == "blocked" for kind, _data in logs))
+        self.assertEqual(trader.risk.trades_today, 0)
 
 
 if __name__ == "__main__":
