@@ -373,6 +373,9 @@ PDT_MIN_EQUITY = 25_000
 # --- Dashboard ----------------------------------------------------------
 DASHBOARD_PORT = int(os.getenv("DASHBOARD_PORT", "8000"))
 LOG_FILE = os.getenv("LOG_FILE", "trader_log.jsonl")
+# Closed trades tagged with the setup that opened them. Same atomic-JSON idea
+# as CRYPTO_STATE_FILE. Override the path in tests or on Railway.
+SETUP_PNL_FILE = os.getenv("SETUP_PNL_FILE", "setup_pnl.json")
 
 
 def crypto_signal_params():

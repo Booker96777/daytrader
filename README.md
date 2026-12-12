@@ -10,6 +10,7 @@ your paper balance, trade stats and the agent's thinking, and you can open it fr
 ```
 app.py          start here: equity agent, 24/7 crypto engine, and the dashboard
 agent.py        equity loop: wakes Claude during US market hours
+backtest.py     replay historical bars through the live setups and print expectancy
 crypto_agent.py crypto loop: long-only, runs nights and weekends, no model calls
 crypto_market.py  15-minute long-only setups, ATR stops, and the trend filter
 crypto_risk.py  crypto size, cooldown, and the equity-based daily loss halt
@@ -17,6 +18,7 @@ risk.py         hard limits every equity order must pass
 broker.py       Alpaca market data, account, equity orders, and crypto orders
 market.py       equity VWAP, opening range, and the per-symbol snapshot
 clocks.py       time comparisons that never mix a clock time with a string
+setup_pnl.py    closed trades by setup, persisted across restarts
 stats.py        turns filled orders into long and short round trips, win rate, P&L
 static/         the dashboard page
 config.py       every setting, read from environment variables / .env
@@ -242,6 +244,42 @@ and it makes 0 Anthropic calls. Weekends are 0 model calls. Check the
 Anthropic console after day one and set a monthly spend limit. To cut the equity calls:
 `AGGRESSION=low`, `CYCLE_MINUTES=5`, or `CLAUDE_MODEL=claude-haiku-5-5`. That does not slow
 crypto; set `CRYPTO_CYCLE_MINUTES` or `CRYPTO_ENABLED=false` for the crypto book.
+
+## Backtest expectancy by setup
+
+`backtest.py` replays bars through the same setup scoring the live loops use
+(`market.signals_for` for stocks, `crypto_market.signals_for` for crypto). It
+does not place orders and it does not read `LIVE_TRADING`.
+
+```bash
+python backtest.py --mode both --days 30
+python backtest.py --mode stocks --days 10 --symbols SPY,QQQ --stock-slippage-pct 0.02
+python backtest.py --mode crypto --days 14 --crypto-fee-pct 0.25 --crypto-spread-pct 0.10 --json bt.json --csv bt.csv
+python backtest.py --mode stocks --bars session.json
+```
+
+`--days` is the Alpaca lookback. `--symbols` overrides the live watchlist.
+`--bars` is a JSON object of symbol to bars (`t/o/h/l/c/v`) and makes no
+network call. Stocks default to $0 commission; add `--stock-slippage-pct` for
+a per-side haircut and `--stock-commission` for a per-share fee. Crypto
+defaults to the live taker fee (`CRYPTO_TAKER_FEE_PCT`, 0.25% per side) plus
+the spread buffer (`CRYPTO_SPREAD_BUFFER_PCT`, 0.10% round trip), about 0.60%
+round trip. Stops, targets, the crypto trail, the crypto cooldown, and the
+position and daily-loss limits are applied. The table is overall, by asset
+class, and by setup name: trades, win rate, average win, average loss, average
+R, profit factor, expectancy, net P&L, and max drawdown.
+
+## Per-setup P&L
+
+Each closed stock or crypto trade is stored with its setup, asset class,
+symbol, side, prices, qty, realized P&L, fee estimate, R, and exit reason
+(`stop`, `target`, `trail`, `eod`, `halt`, `manual`). The file is
+`setup_pnl.json` (or `SETUP_PNL_FILE`) and reloads after a restart. A close
+logs `setup_pnl` with that setup's running stats. About every five minutes,
+while any trade has closed, the process also logs `setup_pnl_summary`.
+
+The dashboard panel **Per-setup P&L** and `GET /api/state` (`setup_pnl`) show
+the same breakdown. Both use the dashboard password.
 
 ## Honest notes
 

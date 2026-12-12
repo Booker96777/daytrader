@@ -407,6 +407,14 @@ class Broker:
         rows = self._fetch_bars(symbol, minutes).get(symbol.upper(), [])[-count:]
         return [self._public_bar(b) for b in rows]
 
+    def historical_stock_bars(self, symbols, days, minutes=1):
+        """1-minute (or `minutes`) bars for a backtest. Timestamps stay aware.
+
+        Same Alpaca request as the live snapshot. Read only: no orders.
+        """
+        raw = self._fetch_bars(symbols, minutes, days=max(int(days), 1))
+        return {symbol: [self._level_bar(bar) for bar in rows] for symbol, rows in raw.items()}
+
     @staticmethod
     def _public_bar(b):
         return {"t": b.timestamp.strftime("%m-%d %H:%M"), "o": round(float(b.open), 2),
@@ -704,6 +712,18 @@ class Broker:
             start=start)
         data = self.crypto_data.get_crypto_bars(req).data or {}
         return {s: data.get(s, []) for s in symbols}
+
+    def historical_crypto_bars(self, symbols, days, minutes=None):
+        """Higher-timeframe crypto bars for a backtest. Timestamps stay aware.
+
+        Same request shape as the live crypto snapshot. Read only: no orders.
+        Volume stays fractional, which the equity bar helper would truncate.
+        """
+        raw = self._fetch_crypto_bars(symbols, minutes=minutes, hours=max(int(days), 1) * 24)
+        out = {}
+        for symbol, rows in raw.items():
+            out[symbol] = [self._crypto_level_bar(bar) for bar in rows if bar is not None]
+        return out
 
     def crypto_watchlist_snapshot(self, symbols, now=None):
         """Higher-timeframe bars plus latest quotes, scored long-only.
