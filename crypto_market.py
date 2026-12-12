@@ -2,7 +2,12 @@
 
 Crypto has no cash open and no regular session, so VWAP resets at midnight ET
 and momentum, EMA, and the rolling range run on the continuous bar stream.
-Shorts are never emitted: Alpaca crypto is long-only.
+The stream is higher-timeframe bars (15 minutes by default), not 1-minute
+noise. Shorts are never emitted: Alpaca crypto is long-only.
+
+Stops are sized off ATR and then clamped to a fee-aware floor and cap. A
+0.15% stop is inside the spread and the round-trip taker fee, so it is not
+a setup. Near-misses are not setups either.
 """
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -112,129 +117,238 @@ def _param(params, key, default):
     return params[key]
 
 
-def _near(price, level, near_pct):
-    if not price or level is None:
-        return False
-    return abs(price - level) / price * 100 <= near_pct + 1e-9
-
-
 def _volume_ok(rel_volume, minimum):
     if rel_volume is None:
         return minimum <= 0
     return rel_volume + 1e-9 >= minimum
 
 
-def _stop_target(price, anchor, increment=None):
-    """Long stop just beyond `anchor`, target 1.5R. Never a short stop."""
-    cushion = max(price * 0.0015, float(increment or 0))
-    stop = min(float(anchor), price - cushion)
-    if stop >= price:
-        stop = price - cushion
-    stop = round_price(stop, increment)
-    if stop is None or stop >= price:
-        stop = round_price(price - cushion, increment)
+def atr(bars, period=14):
+    """Wilder-style average true range over the last `period` bars.
+
+    A short series still returns the mean of the true ranges it has, so a
+    brand-new watchlist symbol is not stuck without a stop width. The caller
+    clamps that width to the fee floor and the cap.
+    """
+    if not bars:
+        return None
+    period = max(int(period or 1), 1)
+    prev_close = None
+    ranges = []
+    for bar in bars:
+        high = float(bar["h"])
+        low = float(bar["l"])
+        close = float(bar["c"])
+        if prev_close is None:
+            true_range = high - low
+        else:
+            true_range = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        ranges.append(true_range)
+        prev_close = close
+    window = ranges[-period:]
+    if not window:
+        return None
+    return sum(window) / len(window)
+
+
+def _spread_pct(summary):
+    bid, ask = summary.get("bid"), summary.get("ask")
+    if not bid or not ask:
+        return None
+    bid, ask = float(bid), float(ask)
+    mid = (bid + ask) / 2 if bid and ask else 0
+    if mid <= 0 or ask < bid:
+        return None
+    return (ask - bid) / mid * 100
+
+
+def trend_allows(bars, summary, params=None):
+    """Long-only regime: price above a rising higher-timeframe EMA and VWAP.
+
+    A falling EMA, a price under that EMA, or a price under the session VWAP
+    is a downtrend. Buying it is how the book caught falling knives.
+    """
+    params = params or {}
+    last = summary.get("last")
+    if last is None:
+        return False
+    closes = [float(b["c"]) for b in bars or []]
+    fast_n = int(_param(params, "ema_fast", 9))
+    slow_n = int(_param(params, "ema_slow", 20))
+    slope_n = max(int(_param(params, "ema_slope_bars", 3)), 1)
+    if len(closes) < slow_n + slope_n:
+        return False
+    fast = ema_series(closes, fast_n)
+    slow = ema_series(closes, slow_n)
+    if len(fast) < 1 or len(slow) < slope_n + 1:
+        return False
+    last = float(last)
+    if last <= slow[-1] or fast[-1] <= slow[-1]:
+        return False
+    if slow[-1] <= slow[-1 - slope_n]:
+        return False
+    vwap_px = summary.get("vwap")
+    if vwap_px is None or last < float(vwap_px):
+        return False
+    return True
+
+
+def stop_and_target(price, anchor, bars, params=None, increment=None):
+    """Fee-aware long stop and target.
+
+    Distance is the largest of the stop floor, ATR times its multiple, and
+    the distance back through the broken level, then capped. A level that
+    sits further than the cap is skipped: a stop inside that level does not
+    honor the setup. The target is at least `target_r` (and at least 2R),
+    and it has to clear round-trip taker fees, the spread buffer, and the
+    minimum target percent.
+    """
+    params = params or {}
+    price = float(price)
+    if price <= 0:
+        return None, None
+    floor_pct = float(_param(params, "min_stop_pct", 1.5))
+    cap_pct = float(_param(params, "max_stop_pct", 3.0))
+    if cap_pct < floor_pct:
+        cap_pct = floor_pct
+    atr_mult = float(_param(params, "atr_mult", 1.5))
+    atr_period = int(_param(params, "atr_period", 14))
+    min_rr = float(_param(params, "min_reward_risk", 2.0))
+    target_r = float(_param(params, "target_r", 2.5))
+    if target_r < min_rr:
+        target_r = min_rr
+    min_target_pct = float(_param(params, "min_target_pct", 2.5))
+    fee = float(_param(params, "taker_fee_pct", 0.25))
+    spread_buf = float(_param(params, "spread_buffer_pct", 0.10))
+    round_trip = 2 * fee + spread_buf
+
+    floor = price * floor_pct / 100
+    cap = price * cap_pct / 100
+    volatility = atr(bars, atr_period)
+    atr_dist = (volatility or 0) * atr_mult
+    structural = 0.0
+    if anchor is not None:
+        structural = price - float(anchor)
+        if structural < 0:
+            structural = 0.0
+    if structural > cap:
+        return None, None
+    dist = max(floor, atr_dist, structural)
+    if dist > cap:
+        dist = cap
+    stop = round_price(price - dist, increment)
+    if stop is None or stop <= 0 or stop >= price:
+        return None, None
     risk = price - stop
-    target = round_price(price + 1.5 * risk, increment)
+    # Rounding can shave the floor. Step one tick further rather than ship a
+    # stop that is back inside the fee band.
+    if risk + price * 1e-8 < floor:
+        tick = float(increment or 0)
+        if tick <= 0:
+            tick = floor * 0.001
+        stop = round_price(float(stop) - tick, increment)
+        if stop is None or stop <= 0 or stop >= price:
+            return None, None
+        risk = price - stop
+    if risk > cap * 1.02:
+        return None, None
+    reward = max(target_r * risk, price * min_target_pct / 100, price * round_trip / 100)
+    if reward < min_rr * risk:
+        reward = min_rr * risk
+    target = round_price(price + reward, increment)
+    if target is None or target <= price:
+        return None, None
+    if (target - price) + 1e-9 < min_rr * risk:
+        return None, None
+    if (target - price) / price * 100 + 1e-9 < max(round_trip, min_target_pct):
+        return None, None
     return stop, target
 
 
-def _add(out, *, symbol, setup, price, anchor, quality, score, why, size_factor, increment):
-    stop, target = _stop_target(price, anchor, increment)
+def _add(out, *, symbol, setup, price, anchor, score, why, bars, params, increment):
+    stop, target = stop_and_target(price, anchor, bars, params, increment)
     if stop is None or target is None or stop <= 0 or stop >= price or target <= price:
         return
+    entry = round_price(price, increment)
+    risk = entry - stop
+    reward = target - entry
     out.append({
-        "symbol": symbol, "setup": setup, "side": "long", "quality": quality,
-        "score": round(score, 1), "size_factor": size_factor,
-        "entry": round_price(price, increment),
-        "stop": stop, "target": target, "why": why,
+        "symbol": symbol, "setup": setup, "side": "long", "quality": "full",
+        "score": round(score, 1), "size_factor": 1.0,
+        "entry": entry, "stop": stop, "target": target, "why": why,
+        "stop_pct": round(risk / entry * 100, 3) if entry else None,
+        "target_pct": round(reward / entry * 100, 3) if entry else None,
+        "reward_risk": round(reward / risk, 3) if risk else None,
     })
 
 
 def signals_for(symbol, bars, summary, params=None, now=None, increment=None):
-    """Ranked long-only setups. Full signals outrank near-misses of the same setup."""
+    """Ranked long-only full setups. Near-misses and downtrends are not signals."""
     params = params or {}
-    now = now or datetime.now(timezone.utc)
     last = summary.get("last")
     if not last:
         return []
-    allow_near = bool(_param(params, "allow_near", True))
-    near_pct = float(_param(params, "near_pct", 0.25))
-    near_size = float(_param(params, "near_size", 0.5))
-    min_rvol = float(_param(params, "min_rvol", 0.5))
-    min_rvol_near = float(_param(params, "min_rvol_near", 0.0))
-    n_bars = int(_param(params, "momentum_bars", 5))
-    range_bars = int(_param(params, "rolling_range_bars", 30))
-    ext_full = float(_param(params, "extension_full", 1.0))
-    ext_near = float(_param(params, "extension_near", 0.6))
-
-    # Momentum, EMA, and the rolling range use the continuous stream so a
-    # setup can fire at 00:05 ET. VWAP extension uses the session summary.
-    continuous = list(bars)
-    if len(continuous) < 1:
+    continuous = list(bars or [])
+    if not continuous:
         return []
-    rvol = summary.get("rel_volume")
-    vol_full = _volume_ok(rvol, min_rvol)
-    vol_near = allow_near and _volume_ok(rvol, min_rvol_near)
+    max_spread = float(_param(params, "max_spread_pct", 0.20))
+    spread = _spread_pct(summary)
+    if spread is not None and spread > max_spread + 1e-9:
+        return []
+    if bool(_param(params, "require_trend", True)) and not trend_allows(continuous, summary, params):
+        return []
+
+    min_rvol = float(_param(params, "min_rvol", 1.0))
+    if not _volume_ok(summary.get("rel_volume"), min_rvol):
+        return []
+    n_bars = int(_param(params, "momentum_bars", 8))
+    range_bars = int(_param(params, "rolling_range_bars", 20))
+    fast_n = int(_param(params, "ema_fast", 9))
+    slow_n = int(_param(params, "ema_slow", 20))
     closes = [float(b["c"]) for b in continuous]
     prev = closes[-2] if len(closes) > 1 else closes[-1]
     out = []
 
-    def emit(setup, anchor, full, near, score, why):
-        if full and vol_full:
-            _add(out, symbol=symbol, setup=setup, price=last, anchor=anchor,
-                 quality="full", score=score, why=why, size_factor=1.0, increment=increment)
-        elif (full or near) and vol_near:
-            _add(out, symbol=symbol, setup=setup, price=last, anchor=anchor,
-                 quality="near", score=score - 15, why="near " + why,
-                 size_factor=near_size, increment=increment)
+    def emit(setup, anchor, full, score, why):
+        # `allow_near` is ignored. A tag of the level is not a trade.
+        if not full:
+            return
+        _add(out, symbol=symbol, setup=setup, price=last, anchor=anchor,
+             score=score, why=why, bars=continuous, params=params, increment=increment)
 
     if len(continuous) > range_bars:
         window = continuous[-(range_bars + 1):-1]
         range_high = max(float(b["h"]) for b in window)
-        emit("rolling_range", range_high,
-             last > range_high, _near(last, range_high, near_pct) and last <= range_high,
+        emit("rolling_range", range_high, last > range_high,
              74, f"break of the prior {range_bars}-bar range high")
 
     vwap_px = summary.get("vwap")
     if vwap_px:
-        emit("vwap", vwap_px,
-             prev < vwap_px <= last, _near(last, vwap_px, near_pct) and last >= prev,
-             64, "VWAP reclaim")
-        ext = summary.get("extension_atr")
-        if ext is not None and last < vwap_px:
-            stall = last >= prev
-            emit("mean_reversion", min(float(continuous[-1]["l"]), last),
-                 ext >= ext_full and stall, allow_near and ext >= ext_near,
-                 52, f"extended {ext:.1f}x below VWAP")
+        emit("vwap", vwap_px, prev < vwap_px <= last, 64, "VWAP reclaim")
 
     if len(continuous) > n_bars:
         window = continuous[-(n_bars + 1):-1]
         n_high = max(float(b["h"]) for b in window)
-        emit("momentum", n_high,
-             last > n_high, _near(last, n_high, near_pct) and last <= n_high,
+        emit("momentum", n_high, last > n_high,
              72, f"break of the prior {n_bars}-bar high")
 
-    fast = ema_series(closes, 9)
-    slow = ema_series(closes, 20)
+    fast = ema_series(closes, fast_n)
+    slow = ema_series(closes, slow_n)
     if len(fast) >= 2 and len(slow) >= 2:
         f_prev, f_now = fast[-2], fast[-1]
         s_prev, s_now = slow[-2], slow[-1]
-        above_vwap = vwap_px is None or last >= vwap_px
+        above_vwap = vwap_px is None or last >= float(vwap_px)
         cross_up = f_prev <= s_prev and f_now > s_now and above_vwap
-        near_up = (allow_near and f_now <= s_now and _near(f_now, s_now, near_pct)
-                   and f_now > f_prev and above_vwap)
-        emit("ema_cross", s_now, cross_up, near_up, 70, "EMA9 crossed above EMA20 with VWAP")
+        emit("ema_cross", s_now, cross_up, 70, "EMA crossed above the slow EMA with VWAP")
         trend_up = f_now > s_now and above_vwap
         bar_low = float(continuous[-1]["l"])
         emit("ema_pullback", bar_low,
              trend_up and bar_low <= f_now and last >= f_now,
-             trend_up and _near(last, f_now, near_pct),
-             68, "pullback to EMA9 in an uptrend")
+             68, "pullback to the fast EMA in an uptrend")
 
     best = {}
     for sig in out:
-        # Long only. A second copy of the same setup keeps the higher score.
-        if sig["side"] != "long":
+        if sig["side"] != "long" or sig.get("quality") != "full":
             continue
         key = sig["setup"]
         if key not in best or sig["score"] > best[key]["score"]:
@@ -251,25 +365,37 @@ def rank_signals(rows):
     return found
 
 
-def ratchet_stop(plan, price):
-    """Raise a long stop as price makes a new high. Never lowers it, never crosses price.
+def ratchet_stop(plan, price, arm_pct=None):
+    """Trail a long stop only after the trade has cleared fees and spread.
 
-    Once the trade is 1R in favor the stop moves to breakeven, then trails one
-    initial risk behind the peak. Alpaca crypto has no trailing-stop order type,
-    so this ratchet is enforced in the engine and mirrored onto a GTC stop-limit.
+    Until the peak is `arm_pct` above the entry (default 1.25%), the stop
+    stays at the original wide level. Noise wicks do not ratchet it. Once
+    armed, the stop trails one initial risk behind the peak. It never loosens
+    and never crosses the price. There is no snap to breakeven: that snap is
+    what turned a 0.15% stop into an instant exit.
+
+    Alpaca crypto has no trailing-stop order type, so this ratchet is enforced
+    in the engine and mirrored onto a GTC stop-limit.
     """
     if not plan or price is None:
         return plan
     price = float(price)
     if price <= 0:
         return plan
+    if arm_pct is None:
+        import config
+        arm_pct = config.CRYPTO_TRAIL_ARM_PCT
+    arm_pct = float(arm_pct or 0)
     entry = float(plan["entry"])
     risk = float(plan.get("initial_risk") or 0)
     peak = max(float(plan.get("peak") or entry), price)
     plan["peak"] = peak
+    if entry <= 0:
+        return plan
+    gain_pct = (peak - entry) / entry * 100
+    if gain_pct + 1e-9 < arm_pct:
+        return plan
     stop = float(plan["stop"])
-    if risk > 0 and peak - entry >= risk and entry < price:
-        stop = max(stop, entry)
     if risk > 0:
         trailed = peak - risk
         if stop < trailed < price:
@@ -278,15 +404,22 @@ def ratchet_stop(plan, price):
     return plan
 
 
-def stop_limit_prices(stop, increment=None):
-    """Sell stop-limit sitting just under the software stop so a fast print can fill.
+def stop_limit_prices(stop, increment=None, band_pct=None):
+    """Sell stop-limit under the software stop so a fast print can still fill.
 
-    Alpaca crypto stop-limits are GTC only. The limit has to be at or below the
-    stop on a sell, or the order is rejected.
+    Alpaca crypto has no stop-market and no OCO. The resting order is a GTC
+    stop-limit backstop for the gap between cycles; the engine still sends an
+    IOC market sell when it sees the stop or the target. The limit has to be
+    at or below the stop on a sell, or the order is rejected. The band is wide
+    enough (default 0.5%) that a fast move is more likely to fill the limit,
+    without turning the backstop into the primary exit.
     """
+    if band_pct is None:
+        import config
+        band_pct = config.CRYPTO_STOP_LIMIT_BAND_PCT
     stop_px = round_price(stop, increment)
     tick = float(increment or 0)
-    band = max(stop_px * 0.003, tick, stop_px * 0.0001)
+    band = max(stop_px * float(band_pct or 0) / 100, tick, stop_px * 0.0001)
     limit = round_price(stop_px - band, increment)
     if limit is None or limit >= stop_px:
         nudge = tick if tick > 0 else stop_px * 0.001

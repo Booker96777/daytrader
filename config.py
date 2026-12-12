@@ -20,10 +20,8 @@ DEFAULT_WATCHLIST = (
 )
 # Liquid USD pairs Alpaca paper trading accepts as BTC/USD (slash, not BTCUSD).
 # Both the trading API and the crypto market-data API use this form.
-DEFAULT_CRYPTO_WATCHLIST = (
-    "BTC/USD,ETH/USD,SOL/USD,DOGE/USD,AVAX/USD,LINK/USD,"
-    "LTC/USD,BCH/USD,UNI/USD,AAVE/USD,XRP/USD,DOT/USD"
-)
+# Majors only. Thinner alts were a churn source; CRYPTO_WATCHLIST can add them back.
+DEFAULT_CRYPTO_WATCHLIST = "BTC/USD,ETH/USD,SOL/USD,AVAX/USD,LINK/USD,DOGE/USD"
 _CRYPTO_QUOTES = ("USD", "USDT", "USDC")
 
 # Profile fields that an environment variable can override.
@@ -54,8 +52,6 @@ PROFILES = {
             "gap_window_minutes": 20,
             "rolling_range_bars": 60,
         },
-        "crypto_max_trades_per_day": 20,
-        "crypto_entries_per_cycle": 1,
     },
     "normal": {
         "max_position_pct": 15,
@@ -82,8 +78,6 @@ PROFILES = {
             "gap_window_minutes": 30,
             "rolling_range_bars": 45,
         },
-        "crypto_max_trades_per_day": 25,
-        "crypto_entries_per_cycle": 1,
     },
     "high": {
         "max_position_pct": 25,
@@ -110,9 +104,6 @@ PROFILES = {
             "gap_window_minutes": 45,
             "rolling_range_bars": 30,
         },
-        # 0 is unlimited. High runs all weekend; a 30-open cap stalls it in under an hour.
-        "crypto_max_trades_per_day": 0,
-        "crypto_entries_per_cycle": 2,
     },
 }
 
@@ -241,13 +232,11 @@ def resolve_settings(env=None):
     signals = dict(profile["signals"])
     signals["opening_range_minutes"] = _pick(
         env, "OPENING_RANGE_MINUTES", profile["opening_range_minutes"], int)
-    # Crypto uses the same size envelope. An explicit MAX_POSITION_PCT,
-    # MAX_OPEN_POSITIONS, MAX_GROSS_EXPOSURE_PCT, or DAILY_LOSS_LIMIT_PCT
-    # applies to both books unless the matching CRYPTO_* variable is set.
-    # The daily open cap does not: high is unlimited, and only
-    # CRYPTO_MAX_TRADES_PER_DAY sets a crypto cap. The crypto cycle follows
-    # the aggression profile, not CYCLE_MINUTES, so slowing stocks does not
-    # slow the 24/7 book.
+    # Equity limits stay on the aggression profile. Crypto does not inherit
+    # them: a 25% stock slot and a 1-minute near-miss book are what shredded
+    # the crypto account. CRYPTO_* variables are the only crypto overrides.
+    # The crypto cycle also ignores CYCLE_MINUTES, so slowing stocks does
+    # not slow stop checks, and speeding stocks up does not speed crypto entries.
     max_position_pct = _pick(env, "MAX_POSITION_PCT", profile["max_position_pct"], float)
     max_open_positions = _pick(env, "MAX_OPEN_POSITIONS", profile["max_open_positions"], int)
     max_gross = _pick(env, "MAX_GROSS_EXPOSURE_PCT", profile["max_gross_exposure_pct"], float)
@@ -271,16 +260,35 @@ def resolve_settings(env=None):
         "fallback_time": as_clock_time(_pick(env, "FALLBACK_TIME", "10:30", as_clock_time)),
         "signals": signals,
         "crypto_enabled": _flag(env, "CRYPTO_ENABLED", True),
-        "crypto_cycle_minutes": _pick(env, "CRYPTO_CYCLE_MINUTES", profile["cycle_minutes"], int),
+        # One minute so open stops are checked often. Signals use CRYPTO_BAR_MINUTES.
+        "crypto_cycle_minutes": _pick(env, "CRYPTO_CYCLE_MINUTES", 1, int),
         "crypto_watchlist": crypto_watchlist,
-        "crypto_max_position_pct": _pick(env, "CRYPTO_MAX_POSITION_PCT", max_position_pct, float),
-        "crypto_max_open_positions": _pick(env, "CRYPTO_MAX_OPEN_POSITIONS", max_open_positions, int),
-        "crypto_max_gross_exposure_pct": _pick(env, "CRYPTO_MAX_GROSS_EXPOSURE_PCT", max_gross, float),
-        "crypto_max_trades_per_day": _pick_cap(
-            env, "CRYPTO_MAX_TRADES_PER_DAY", profile["crypto_max_trades_per_day"]),
-        "crypto_daily_loss_limit_pct": _pick(env, "CRYPTO_DAILY_LOSS_LIMIT_PCT", daily_loss, float),
-        "crypto_entries_per_cycle": _pick(
-            env, "CRYPTO_ENTRIES_PER_CYCLE", profile["crypto_entries_per_cycle"], int),
+        "crypto_max_position_pct": _pick(env, "CRYPTO_MAX_POSITION_PCT", 12, float),
+        "crypto_max_open_positions": _pick(env, "CRYPTO_MAX_OPEN_POSITIONS", 3, int),
+        "crypto_max_gross_exposure_pct": _pick(env, "CRYPTO_MAX_GROSS_EXPOSURE_PCT", 40, float),
+        "crypto_max_trades_per_day": _pick_cap(env, "CRYPTO_MAX_TRADES_PER_DAY", 12),
+        "crypto_daily_loss_limit_pct": _pick(env, "CRYPTO_DAILY_LOSS_LIMIT_PCT", 3, float),
+        "crypto_entries_per_cycle": _pick(env, "CRYPTO_ENTRIES_PER_CYCLE", 1, int),
+        "crypto_bar_minutes": _pick(env, "CRYPTO_BAR_MINUTES", 15, int),
+        "crypto_momentum_bars": _pick(env, "CRYPTO_MOMENTUM_BARS", 8, int),
+        "crypto_range_bars": _pick(env, "CRYPTO_RANGE_BARS", 20, int),
+        "crypto_min_rvol": _pick(env, "CRYPTO_MIN_RVOL", 1.0, float),
+        "crypto_ema_fast": _pick(env, "CRYPTO_EMA_FAST", 9, int),
+        "crypto_ema_slow": _pick(env, "CRYPTO_EMA_SLOW", 20, int),
+        "crypto_ema_slope_bars": _pick(env, "CRYPTO_EMA_SLOPE_BARS", 3, int),
+        "crypto_min_stop_pct": _pick(env, "CRYPTO_MIN_STOP_PCT", 1.5, float),
+        "crypto_max_stop_pct": _pick(env, "CRYPTO_MAX_STOP_PCT", 3.0, float),
+        "crypto_atr_period": _pick(env, "CRYPTO_ATR_PERIOD", 14, int),
+        "crypto_atr_mult": _pick(env, "CRYPTO_ATR_MULT", 1.5, float),
+        "crypto_min_reward_risk": _pick(env, "CRYPTO_MIN_REWARD_RISK", 2.0, float),
+        "crypto_target_r": _pick(env, "CRYPTO_TARGET_R", 2.5, float),
+        "crypto_min_target_pct": _pick(env, "CRYPTO_MIN_TARGET_PCT", 2.5, float),
+        "crypto_taker_fee_pct": _pick(env, "CRYPTO_TAKER_FEE_PCT", 0.25, float),
+        "crypto_spread_buffer_pct": _pick(env, "CRYPTO_SPREAD_BUFFER_PCT", 0.10, float),
+        "crypto_max_spread_pct": _pick(env, "CRYPTO_MAX_SPREAD_PCT", 0.20, float),
+        "crypto_trail_arm_pct": _pick(env, "CRYPTO_TRAIL_ARM_PCT", 1.25, float),
+        "crypto_cooldown_minutes": _pick(env, "CRYPTO_COOLDOWN_MINUTES", 30, int),
+        "crypto_stop_limit_band_pct": _pick(env, "CRYPTO_STOP_LIMIT_BAND_PCT", 0.5, float),
     }
 
 
@@ -318,8 +326,10 @@ DAILY_LOSS_LIMIT_PCT = _S["daily_loss_limit_pct"]
 FLATTEN_MINUTES_BEFORE_CLOSE = int(os.getenv("FLATTEN_MINUTES_BEFORE_CLOSE", "10"))
 
 # --- Crypto book (24/7, long-only, own loop) ----------------------------
-# On unless CRYPTO_ENABLED is explicitly false/0/off. Cycle length tracks the
-# aggression profile (1 minute on high) unless CRYPTO_CYCLE_MINUTES is set.
+# On unless CRYPTO_ENABLED is explicitly false/0/off. The cycle is 1 minute
+# so stops are watched between 15-minute signal bars. It does not follow
+# AGGRESSION or CYCLE_MINUTES. Size, slots, and the daily loss halt are
+# crypto-only too: MAX_POSITION_PCT and DAILY_LOSS_LIMIT_PCT do not apply.
 CRYPTO_ENABLED = _S["crypto_enabled"]
 CRYPTO_CYCLE_MINUTES = _S["crypto_cycle_minutes"]
 CRYPTO_WATCHLIST = _S["crypto_watchlist"]
@@ -329,6 +339,26 @@ CRYPTO_MAX_GROSS_EXPOSURE_PCT = _S["crypto_max_gross_exposure_pct"]
 CRYPTO_MAX_TRADES_PER_DAY = _S["crypto_max_trades_per_day"]
 CRYPTO_DAILY_LOSS_LIMIT_PCT = _S["crypto_daily_loss_limit_pct"]
 CRYPTO_ENTRIES_PER_CYCLE = _S["crypto_entries_per_cycle"]
+CRYPTO_BAR_MINUTES = _S["crypto_bar_minutes"]
+CRYPTO_MOMENTUM_BARS = _S["crypto_momentum_bars"]
+CRYPTO_RANGE_BARS = _S["crypto_range_bars"]
+CRYPTO_MIN_RVOL = _S["crypto_min_rvol"]
+CRYPTO_EMA_FAST = _S["crypto_ema_fast"]
+CRYPTO_EMA_SLOW = _S["crypto_ema_slow"]
+CRYPTO_EMA_SLOPE_BARS = _S["crypto_ema_slope_bars"]
+CRYPTO_MIN_STOP_PCT = _S["crypto_min_stop_pct"]
+CRYPTO_MAX_STOP_PCT = _S["crypto_max_stop_pct"]
+CRYPTO_ATR_PERIOD = _S["crypto_atr_period"]
+CRYPTO_ATR_MULT = _S["crypto_atr_mult"]
+CRYPTO_MIN_REWARD_RISK = _S["crypto_min_reward_risk"]
+CRYPTO_TARGET_R = _S["crypto_target_r"]
+CRYPTO_MIN_TARGET_PCT = _S["crypto_min_target_pct"]
+CRYPTO_TAKER_FEE_PCT = _S["crypto_taker_fee_pct"]
+CRYPTO_SPREAD_BUFFER_PCT = _S["crypto_spread_buffer_pct"]
+CRYPTO_MAX_SPREAD_PCT = _S["crypto_max_spread_pct"]
+CRYPTO_TRAIL_ARM_PCT = _S["crypto_trail_arm_pct"]
+CRYPTO_COOLDOWN_MINUTES = _S["crypto_cooldown_minutes"]
+CRYPTO_STOP_LIMIT_BAND_PCT = _S["crypto_stop_limit_band_pct"]
 # Alpaca rejects crypto orders under $1 notional. The asset's own min qty still applies.
 CRYPTO_MIN_NOTIONAL = float(os.getenv("CRYPTO_MIN_NOTIONAL", "1") or 1)
 # Headroom so a market buy is not rejected for fees or a tick of slippage.
@@ -343,3 +373,58 @@ PDT_MIN_EQUITY = 25_000
 # --- Dashboard ----------------------------------------------------------
 DASHBOARD_PORT = int(os.getenv("DASHBOARD_PORT", "8000"))
 LOG_FILE = os.getenv("LOG_FILE", "trader_log.jsonl")
+
+
+def crypto_signal_params():
+    """Long-only crypto setup knobs. Read at call time so tests can patch them.
+
+    These do not follow the equity SIGNALS profile. Near-misses stay off.
+    """
+    return {
+        "bar_minutes": CRYPTO_BAR_MINUTES,
+        "momentum_bars": CRYPTO_MOMENTUM_BARS,
+        "rolling_range_bars": CRYPTO_RANGE_BARS,
+        "min_rvol": CRYPTO_MIN_RVOL,
+        "ema_fast": CRYPTO_EMA_FAST,
+        "ema_slow": CRYPTO_EMA_SLOW,
+        "ema_slope_bars": CRYPTO_EMA_SLOPE_BARS,
+        "min_stop_pct": CRYPTO_MIN_STOP_PCT,
+        "max_stop_pct": CRYPTO_MAX_STOP_PCT,
+        "atr_period": CRYPTO_ATR_PERIOD,
+        "atr_mult": CRYPTO_ATR_MULT,
+        "min_reward_risk": CRYPTO_MIN_REWARD_RISK,
+        "target_r": CRYPTO_TARGET_R,
+        "min_target_pct": CRYPTO_MIN_TARGET_PCT,
+        "taker_fee_pct": CRYPTO_TAKER_FEE_PCT,
+        "spread_buffer_pct": CRYPTO_SPREAD_BUFFER_PCT,
+        "max_spread_pct": CRYPTO_MAX_SPREAD_PCT,
+        "require_trend": True,
+        "allow_near": False,
+    }
+
+
+def crypto_limits():
+    """Dashboard and status payload for the crypto book."""
+    return {
+        "max_position_pct": CRYPTO_MAX_POSITION_PCT,
+        "max_positions": CRYPTO_MAX_OPEN_POSITIONS,
+        "gross_pct": CRYPTO_MAX_GROSS_EXPOSURE_PCT,
+        "max_trades": CRYPTO_MAX_TRADES_PER_DAY,
+        "daily_loss_pct": CRYPTO_DAILY_LOSS_LIMIT_PCT,
+        "entries_per_cycle": CRYPTO_ENTRIES_PER_CYCLE,
+        "min_notional": CRYPTO_MIN_NOTIONAL,
+        "bar_minutes": CRYPTO_BAR_MINUTES,
+        "cooldown_minutes": CRYPTO_COOLDOWN_MINUTES,
+        "min_stop_pct": CRYPTO_MIN_STOP_PCT,
+        "max_stop_pct": CRYPTO_MAX_STOP_PCT,
+        "min_reward_risk": CRYPTO_MIN_REWARD_RISK,
+        "target_r": CRYPTO_TARGET_R,
+        "min_target_pct": CRYPTO_MIN_TARGET_PCT,
+        "trail_arm_pct": CRYPTO_TRAIL_ARM_PCT,
+        "taker_fee_pct": CRYPTO_TAKER_FEE_PCT,
+    }
+
+
+def round_trip_cost_pct():
+    """Taker fee each side plus a spread buffer, in percent."""
+    return 2 * float(CRYPTO_TAKER_FEE_PCT) + float(CRYPTO_SPREAD_BUFFER_PCT)

@@ -285,7 +285,7 @@ async function refresh() {
   ];
   $("cryptoStats").innerHTML = cryptoItems.map(([k, v, c]) => `<div><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join("");
   $("cryptoLimits").textContent = cr.enabled
-    ? `Crypto is long-only and runs 24/7, including nights and weekends. ${cl.max_position_pct}% per pair · ${cl.max_positions} positions · ${cl.gross_pct}% gross · ${cl.max_trades > 0 ? cl.max_trades + " opens/ET day" : "no daily open cap"} · ${cl.entries_per_cycle} new names/cycle · halt -${cl.daily_loss_pct}% of equity on the ET day · min ${usd(cl.min_notional || 1)} · ${cr.halted_reason || cr.last && cr.last.note || ""}${cryptoNames ? " · " + cryptoNames : ""}`
+    ? `Crypto is long-only and runs 24/7, including nights and weekends. ${cl.bar_minutes || 15}-min signals · stop ${cl.min_stop_pct || 1.5}–${cl.max_stop_pct || 3}% · ${cl.min_reward_risk || 2}R min · trail after +${cl.trail_arm_pct || 1.25}% · ${cl.cooldown_minutes || 30}m cooldown · ${cl.max_position_pct}% per pair · ${cl.max_positions} positions · ${cl.gross_pct}% gross · ${cl.max_trades > 0 ? cl.max_trades + " opens/ET day" : "no daily open cap"} · ${cl.entries_per_cycle} new names/cycle · halt -${cl.daily_loss_pct}% of equity · min ${usd(cl.min_notional || 1)} · ${cr.halted_reason || cr.last && cr.last.note || ""}${cryptoNames ? " · " + cryptoNames : ""}`
     : "Crypto engine is off (CRYPTO_ENABLED=false).";
 
   const pos = s.positions || [];

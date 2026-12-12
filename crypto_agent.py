@@ -2,16 +2,18 @@
 waits for the US cash session or flattens at 15:50 ET.
 
 Alpaca crypto is long-only and has no bracket, OCO, stop-market, or trailing-stop
-orders. Stops and targets are checked every cycle against the latest quote. A
-GTC stop-limit rests at the broker as a backstop for the gap between cycles.
+orders. Stops and targets are checked every cycle against the latest quote, on
+a 1-minute clock by default, while signals are scored on higher-timeframe bars.
+A GTC stop-limit rests at the broker as a backstop for the gap between cycles.
 Closing a pair cancels open orders first so the close is not rejected for
 held_for_orders.
 
-The engine does not call the model. Signals are scored locally, which keeps
-Anthropic traffic on the equity loop only.
+Entries are full setups only. A flat book does not force a buy, and a stop-out
+starts a per-symbol cooldown. The engine does not call the model. Signals are
+scored locally, which keeps Anthropic traffic on the equity loop only.
 """
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import config
@@ -90,17 +92,21 @@ class CryptoTrader:
         positions = _crypto_positions(all_positions)
         # Date is the ET calendar day. UTC midnight is still the previous
         # evening in New York, and the open counter must not reset then.
-        self.risk.new_day(now.astimezone(_ET).date(), positions)
+        self.risk.new_day(now.astimezone(_ET).date(), all_positions)
         self.paused = bool(self.paused or self.risk.paused)
         account = self.broker.account() or {}
         equity = float(account.get("equity") or 0)
-        halted, pnl, pct = self.risk.check_daily_loss(positions, equity)
+        halted, pnl, pct = self.risk.check_daily_loss(positions, equity, all_positions)
         self.day_pnl, self.day_pnl_pct = pnl, pct
         self._log_account(now, account, all_positions)
         if halted:
-            log("crypto_halt", why=halted, day_pnl=round(pnl, 2))
+            log("crypto_halt", why=halted, day_pnl=round(pnl, 2),
+                equity=round(equity, 2),
+                equity_anchor=self.risk.pnl_detail.get("anchor"),
+                mark_pnl=round(float(self.risk.pnl_detail.get("mark") or 0), 2),
+                equity_pnl=round(float(self.risk.pnl_detail.get("attributed") or 0), 2))
             if positions:
-                self.flatten(why="crypto daily loss")
+                self.flatten(why="crypto daily loss", now=now)
             self._remember(now, 0, 0, 0, halted)
             self.risk.save()
             return
@@ -112,7 +118,7 @@ class CryptoTrader:
             rows = []
         quotes = {row["symbol"]: {"bid": row.get("bid"), "ask": row.get("ask")} for row in rows}
 
-        exits = self._enforce_exits(positions, quotes)
+        exits = self._enforce_exits(positions, quotes, now)
         positions = _crypto_positions(self.broker.positions())
         opened = 0
         if self.paused:
@@ -120,7 +126,7 @@ class CryptoTrader:
         elif not rows and not positions:
             note = "no crypto data this cycle"
         else:
-            opened, note = self._enter(rows, positions, account)
+            opened, note = self._enter(rows, positions, account, now)
             positions = _crypto_positions(self.broker.positions())
         self._sync_protection(positions, quotes)
         self._remember(now, len(crypto_market.rank_signals(rows)), opened, exits, note)
@@ -139,13 +145,21 @@ class CryptoTrader:
 
         crypto_positions = _crypto_positions(positions)
         equity_positions = [p for p in positions or [] if not is_crypto_position(p)]
+        detail = self.risk.pnl_detail or {}
         snap = {
             "equity": money(account.get("equity")),
             "cash": money(account.get("cash")),
             "buying_power": money(account.get("buying_power")),
             "day_pnl": money(account.get("day_pnl")),
             "day_pnl_pct": round(float(account.get("day_pnl_pct") or 0), 4),
-            "crypto_day_pnl": money(self.risk.day_pnl(crypto_positions)),
+            # Halt figure: worse of mark-to-market and fee-inclusive equity change.
+            "crypto_day_pnl": money(self.day_pnl),
+            "crypto_day_pnl_pct": round(float(self.day_pnl_pct or 0), 4),
+            "crypto_mark_pnl": money(detail.get("mark")),
+            "crypto_equity_pnl": money(detail.get("attributed")),
+            "equity_anchor": money(detail.get("anchor")),
+            "account_equity_change": money(detail.get("equity_change")),
+            "stock_day_pnl": money(detail.get("stock_pnl")),
             "crypto_unrealized": money(sum(float(p.get("unrealized_pnl") or 0) for p in crypto_positions)),
             "equity_unrealized": money(sum(float(p.get("unrealized_pnl") or 0) for p in equity_positions)),
         }
@@ -178,7 +192,19 @@ class CryptoTrader:
             "note": note,
         }
 
-    def _enforce_exits(self, positions, quotes):
+    def _net_pnl(self, entry, exit_px, qty):
+        """Price P&L minus the taker fee on the entry and the exit.
+
+        Spread and extra slippage show up in the account equity change, which
+        is what the daily halt uses. This number is the logged close.
+        """
+        qty = abs(float(qty or 0))
+        gross = (float(exit_px) - float(entry)) * qty
+        fee_pct = float(config.CRYPTO_TAKER_FEE_PCT or 0) / 100.0
+        fees = fee_pct * (abs(float(entry)) + abs(float(exit_px))) * qty
+        return gross - fees
+
+    def _enforce_exits(self, positions, quotes, now):
         from agent import log
 
         exits = 0
@@ -213,8 +239,8 @@ class CryptoTrader:
             except Exception as exc:
                 log("crypto_error", error=f"{sym} {reason} close failed: {exc}")
                 continue
-            realized = (exit_px - entry) * qty
-            self.risk.record_close(sym, realized)
+            realized = self._net_pnl(entry, exit_px, qty)
+            self.risk.record_close(sym, realized, now=now)
             kind = "crypto_target" if reason == "target" else "crypto_stop"
             log(kind, symbol=sym, qty=qty, price=exit_px, stop=plan.get("initial_stop"),
                 target=plan.get("target"), pnl=round(realized, 2))
@@ -222,16 +248,31 @@ class CryptoTrader:
         return exits
 
     def _adopt(self, pos, price):
-        """A position with no plan (restart, or a fill we didn't record) gets a stop."""
+        """A position with no plan (restart, or a fill we didn't record) gets a stop.
+
+        The stop uses the same floor as a new entry. The target stays above
+        the current price so a restart does not immediately flatten a winner.
+        """
         entry = float(pos.get("avg_entry") or price)
-        risk = max(entry * 0.01, 0.0)
+        floor_pct = float(config.CRYPTO_MIN_STOP_PCT or 1.5) / 100
+        cap_pct = float(config.CRYPTO_MAX_STOP_PCT or floor_pct * 100) / 100
+        if cap_pct < floor_pct:
+            cap_pct = floor_pct
+        risk = entry * floor_pct
         stop = crypto_market.round_price(min(entry, price) - risk)
         if stop is None or stop >= price:
-            stop = crypto_market.round_price(price * 0.99)
-        target = crypto_market.round_price(entry + 1.5 * (entry - stop))
+            stop = crypto_market.round_price(price * (1 - floor_pct))
+        if stop is not None and entry > 0 and (entry - stop) / entry > cap_pct * 1.02:
+            stop = crypto_market.round_price(min(entry, price) * (1 - cap_pct))
+        target_r = max(float(config.CRYPTO_TARGET_R or 2.5), float(config.CRYPTO_MIN_REWARD_RISK or 2))
+        risk_px = max(entry - float(stop or 0), entry * floor_pct)
+        target = entry + target_r * risk_px
+        if price >= target:
+            target = price + target_r * risk_px
+        target = crypto_market.round_price(target)
         plan = {
             "entry": entry, "stop": stop, "initial_stop": stop,
-            "initial_risk": max(entry - stop, price * 0.01),
+            "initial_risk": max(entry - float(stop or entry), entry * floor_pct),
             "target": target, "peak": max(entry, price),
             "qty": abs(float(pos.get("qty") or 0)),
             "resting_stop": None, "adopted": True,
@@ -239,11 +280,10 @@ class CryptoTrader:
         self.risk.plans[normalize_crypto_symbol(pos.get("symbol"))] = plan
         return plan
 
-    def _enter(self, rows, positions, account):
+    def _enter(self, rows, positions, account, now):
         from agent import log
 
         held = {normalize_crypto_symbol(p.get("symbol")) for p in positions}
-        was_flat = not held
         signals = crypto_market.rank_signals(rows)
         if not signals:
             return 0, "no ranked signal"
@@ -266,11 +306,14 @@ class CryptoTrader:
                 continue
             if sig.get("side") != "long":
                 continue
+            # Near-misses and the old flat-book fallback are not trades.
+            # Only a clean full setup can open.
+            if sig.get("quality") != "full":
+                blocked.append(f"{sym} skipped ({sig.get('quality') or 'unranked'} setup)")
+                continue
             rules = self._rules(sym)
             factor = float(sig.get("size_factor") or 1)
-            # Near-misses are half size. A flat book still takes them on profiles
-            # that allow near signals, so the engine does not sit out.
-            day_pnl = self.risk.day_pnl(book)
+            day_pnl = self.risk.current_pnl(book)
             budget = spendable_usd(account, reserved)
             qty = crypto_qty_for(
                 sig["entry"], sig["stop"], account, factor, rules,
@@ -289,7 +332,8 @@ class CryptoTrader:
                 continue
             reason = self.risk.check_order(
                 sym, qty, "buy", sig["entry"], account, book,
-                stop=sig["stop"], rules=rules, day_pnl=day_pnl, reserved_usd=reserved)
+                stop=sig["stop"], target=sig.get("target"), rules=rules,
+                day_pnl=day_pnl, reserved_usd=reserved, now=now)
             if reason:
                 blocked.append(f"{sym}: {reason}")
                 log("crypto_blocked", symbol=sym, qty=qty, side="buy", why=reason)
@@ -332,11 +376,12 @@ class CryptoTrader:
             self.risk.record_open(sym, plan)
             held.add(sym)
             opened += 1
-            kind = "crypto_fallback" if was_flat else "crypto_trade"
-            log(kind, symbol=sym, qty=filled, side="buy", price=price,
-                stop=sig["stop"], target=sig["target"], setup=sig["setup"],
-                quality=sig["quality"], reason=sig["why"])
-            was_flat = False
+            stop_pct = (price - float(sig["stop"])) / price * 100 if price else 0
+            target_pct = (float(sig["target"]) - price) / price * 100 if price else 0
+            log("crypto_trade", symbol=sym, qty=filled, side="buy", price=price,
+                stop=sig["stop"], target=sig["target"],
+                stop_pct=round(stop_pct, 3), target_pct=round(target_pct, 3),
+                setup=sig["setup"], quality=sig["quality"], reason=sig["why"])
             notional = filled * price
             reserved = max(0.0, reserved - requested + notional)
             book.append({
@@ -389,7 +434,7 @@ class CryptoTrader:
                 continue
             plan["resting_stop"] = stop
 
-    def flatten(self, why="manual"):
+    def flatten(self, why="manual", now=None):
         from agent import log
 
         positions = _crypto_positions(self.broker.positions())
@@ -403,7 +448,7 @@ class CryptoTrader:
             entry = float(pos.get("avg_entry") or 0)
             price = float(pos.get("price") or entry)
             qty = abs(float(pos.get("qty") or 0))
-            self.risk.record_close(sym, (price - entry) * qty)
+            self.risk.record_close(sym, self._net_pnl(entry, price, qty), now=now)
         self.risk.clear_plans()
         log("crypto_flatten", why=why, count=len(positions))
         self.risk.save()
@@ -449,15 +494,7 @@ class CryptoTrader:
             "day_pnl_pct": self.day_pnl_pct,
             "last": self.last,
             "plans": self.risk.plans,
-            "limits": {
-                "max_position_pct": config.CRYPTO_MAX_POSITION_PCT,
-                "max_positions": config.CRYPTO_MAX_OPEN_POSITIONS,
-                "gross_pct": config.CRYPTO_MAX_GROSS_EXPOSURE_PCT,
-                "max_trades": config.CRYPTO_MAX_TRADES_PER_DAY,
-                "daily_loss_pct": config.CRYPTO_DAILY_LOSS_LIMIT_PCT,
-                "entries_per_cycle": config.CRYPTO_ENTRIES_PER_CYCLE,
-                "min_notional": config.CRYPTO_MIN_NOTIONAL,
-            },
+            "limits": config.crypto_limits(),
         }
 
     def run(self, sleep=time.sleep):
