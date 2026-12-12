@@ -22,8 +22,8 @@ from config import (
 )
 from crypto_agent import CryptoTrader
 from crypto_market import (
-    rank_signals, ratchet_stop, round_price, session_bars, signals_for, stop_limit_prices,
-    summarize,
+    atr, rank_signals, ratchet_stop, round_price, session_bars, signals_for,
+    stop_and_target, stop_limit_prices, summarize, trend_allows,
 )
 from crypto_risk import (
     CryptoRisk, crypto_qty_for, format_qty, is_increment_multiple, quantize_qty,
@@ -33,8 +33,7 @@ from agent import Trader
 
 ET = ZoneInfo("America/New_York")
 
-PAIRS = ["BTC/USD", "ETH/USD", "SOL/USD", "DOGE/USD", "AVAX/USD", "LINK/USD",
-         "LTC/USD", "BCH/USD", "UNI/USD", "AAVE/USD", "XRP/USD", "DOT/USD"]
+PAIRS = ["BTC/USD", "ETH/USD", "SOL/USD", "AVAX/USD", "LINK/USD", "DOGE/USD"]
 
 LOOSE = {
     "allow_near": True, "near_pct": 0.3, "near_size": 0.5, "momentum_bars": 5,
@@ -103,12 +102,30 @@ def crypto_data_broker(bars, bid=10.70, ask=10.72):
     return broker
 
 
-def breakout_series(factory, volume=0.4):
-    """Five quiet minutes, then a break. Volume stays under 1 so int() would zero it."""
-    start = at(12, 3, 0)
-    bars = [factory(start + timedelta(minutes=i), 10, 10, 9.8, 10, volume) for i in range(5)]
-    bars.append(factory(start + timedelta(minutes=5), 10.4, 10.8, 10.3, 10.7, volume))
+def trend_breakout(factory, volume=0.4, n=48, last=10.71, start=None):
+    """Rising 15-minute bars that finish above a rising EMA and then break out.
+
+    Volume stays fractional so an int() truncation would zero the bar and
+    block the relative-volume gate. The last close matches a 10.70/10.72 quote.
+    """
+    start = start or at(12, 0, 15)
+    first = last * 0.92
+    bars = []
+    for i in range(n):
+        if i < n - 1:
+            close = first + (last * 0.985 - first) * (i / (n - 2))
+        else:
+            close = last
+        open_ = close * 0.998
+        high = close * 1.001
+        low = min(open_, close) * 0.998
+        bars.append(factory(start + timedelta(minutes=15 * i), open_, high, low, close, volume))
     return bars
+
+
+def breakout_series(factory, volume=0.4):
+    """Uptrend breakout used by the broker snapshot tests. See trend_breakout."""
+    return trend_breakout(factory, volume=volume)
 
 
 def at(day, hour, minute):
@@ -130,14 +147,19 @@ def crypto_pos(symbol, qty, price, unrealized=0.0, asset_class="crypto"):
     }
 
 
-def signal(symbol="BTC/USD", score=80, factor=1.0, entry=100.0, stop=99.0, target=101.5):
+def signal(symbol="BTC/USD", score=80, factor=1.0, entry=100.0, stop=None, target=None):
+    """A full long that clears the 1.5% stop floor and the 2.5R target."""
+    if stop is None:
+        stop = round(entry * (1 - 0.015), 8)
+    if target is None:
+        target = round(entry + 2.5 * (entry - stop), 8)
     return {
         "symbol": symbol, "last": entry, "bid": entry, "ask": entry,
         "signals": [{
             "symbol": symbol, "setup": "momentum", "side": "long",
             "quality": "full" if factor >= 1 else "near",
             "score": score, "size_factor": factor, "entry": entry, "stop": stop,
-            "target": target, "why": "1-min break",
+            "target": target, "why": "15-min break",
         }],
     }
 
@@ -207,7 +229,7 @@ class SymbolTests(unittest.TestCase):
 
     def test_default_watchlist_is_the_liquid_pairs(self):
         self.assertEqual(parse_crypto_watchlist(None), PAIRS)
-        self.assertEqual(len(PAIRS), 12)
+        self.assertEqual(len(PAIRS), 6)
         self.assertEqual(parse_crypto_watchlist("btcusd, eth/usd, AAPL, sol-usd"),
                          ["BTC/USD", "ETH/USD", "SOL/USD"])
         self.assertEqual(parse_crypto_watchlist(""), [])
@@ -216,22 +238,40 @@ class SymbolTests(unittest.TestCase):
         high = resolve_settings({})
         self.assertTrue(high["crypto_enabled"])
         self.assertEqual(high["crypto_cycle_minutes"], 1)
-        self.assertEqual(high["crypto_max_position_pct"], 25)
-        self.assertEqual(high["crypto_max_open_positions"], 8)
-        self.assertEqual(high["crypto_max_gross_exposure_pct"], 150)
-        self.assertEqual(high["crypto_max_trades_per_day"], 0)
-        self.assertEqual(high["crypto_daily_loss_limit_pct"], 5)
-        self.assertEqual(high["crypto_entries_per_cycle"], 2)
+        self.assertEqual(high["crypto_max_position_pct"], 12)
+        self.assertEqual(high["crypto_max_open_positions"], 3)
+        self.assertEqual(high["crypto_max_gross_exposure_pct"], 40)
+        self.assertEqual(high["crypto_max_trades_per_day"], 12)
+        self.assertEqual(high["crypto_daily_loss_limit_pct"], 3)
+        self.assertEqual(high["crypto_entries_per_cycle"], 1)
+        self.assertEqual(high["crypto_bar_minutes"], 15)
+        self.assertEqual(high["crypto_min_stop_pct"], 1.5)
+        self.assertEqual(high["crypto_max_stop_pct"], 3.0)
+        self.assertEqual(high["crypto_min_reward_risk"], 2.0)
+        self.assertEqual(high["crypto_target_r"], 2.5)
+        self.assertEqual(high["crypto_cooldown_minutes"], 30)
+        self.assertEqual(high["crypto_trail_arm_pct"], 1.25)
         self.assertEqual(high["crypto_watchlist"], PAIRS)
+        # Equity stays on the high profile. Crypto does not inherit it.
+        self.assertEqual(high["max_position_pct"], 25)
+        self.assertEqual(high["max_open_positions"], 8)
+        self.assertEqual(high["daily_loss_limit_pct"], 5)
+        self.assertEqual(high["max_trades_per_day"], 30)
 
         low = resolve_settings({"AGGRESSION": "low"})
-        self.assertEqual(low["crypto_cycle_minutes"], 5)
-        self.assertEqual(low["crypto_max_position_pct"], 10)
-        self.assertEqual(low["crypto_max_open_positions"], 4)
+        self.assertEqual(low["max_position_pct"], 10)
+        self.assertEqual(low["max_open_positions"], 4)
+        self.assertEqual(low["cycle_minutes"], 5)
+        self.assertEqual(low["daily_loss_limit_pct"], 2)
+        self.assertEqual(low["crypto_cycle_minutes"], 1)
+        self.assertEqual(low["crypto_max_position_pct"], 12)
+        self.assertEqual(low["crypto_max_open_positions"], 3)
         self.assertEqual(low["crypto_entries_per_cycle"], 1)
-        self.assertEqual(low["crypto_max_trades_per_day"], 20)
+        self.assertEqual(low["crypto_max_trades_per_day"], 12)
+        self.assertEqual(low["crypto_daily_loss_limit_pct"], 3)
         self.assertEqual(low["crypto_watchlist"], PAIRS)
-        self.assertEqual(resolve_settings({"AGGRESSION": "normal"})["crypto_max_trades_per_day"], 25)
+        self.assertEqual(resolve_settings({"AGGRESSION": "normal"})["crypto_max_trades_per_day"], 12)
+        self.assertEqual(resolve_settings({"AGGRESSION": "normal"})["max_position_pct"], 15)
         self.assertEqual(resolve_settings({"CRYPTO_MAX_TRADES_PER_DAY": "15"})["crypto_max_trades_per_day"], 15)
         self.assertEqual(resolve_settings({"CRYPTO_MAX_TRADES_PER_DAY": "0"})["crypto_max_trades_per_day"], 0)
         self.assertEqual(resolve_settings({"CRYPTO_MAX_TRADES_PER_DAY": "none"})["crypto_max_trades_per_day"], 0)
@@ -239,10 +279,10 @@ class SymbolTests(unittest.TestCase):
         # The equity open cap does not flow into the crypto book.
         capped = resolve_settings({"MAX_TRADES_PER_DAY": "5"})
         self.assertEqual(capped["max_trades_per_day"], 5)
-        self.assertEqual(capped["crypto_max_trades_per_day"], 0)
+        self.assertEqual(capped["crypto_max_trades_per_day"], 12)
         low_capped = resolve_settings({"AGGRESSION": "low", "MAX_TRADES_PER_DAY": "5"})
         self.assertEqual(low_capped["max_trades_per_day"], 5)
-        self.assertEqual(low_capped["crypto_max_trades_per_day"], 20)
+        self.assertEqual(low_capped["crypto_max_trades_per_day"], 12)
 
         tuned = resolve_settings({
             "CYCLE_MINUTES": "9", "CRYPTO_CYCLE_MINUTES": "3",
@@ -256,17 +296,23 @@ class SymbolTests(unittest.TestCase):
         self.assertEqual(tuned["crypto_max_position_pct"], 7)
         self.assertEqual(tuned["crypto_watchlist"], ["BTC/USD", "ADA/USD"])
 
-        shared = resolve_settings({"MAX_POSITION_PCT": "12", "MAX_OPEN_POSITIONS": "3"})
+        shared = resolve_settings({
+            "MAX_POSITION_PCT": "22", "MAX_OPEN_POSITIONS": "7", "DAILY_LOSS_LIMIT_PCT": "4",
+        })
+        self.assertEqual(shared["max_position_pct"], 22)
+        self.assertEqual(shared["max_open_positions"], 7)
+        self.assertEqual(shared["daily_loss_limit_pct"], 4)
         self.assertEqual(shared["crypto_max_position_pct"], 12)
         self.assertEqual(shared["crypto_max_open_positions"], 3)
+        self.assertEqual(shared["crypto_daily_loss_limit_pct"], 3)
 
 
 class SizingTests(unittest.TestCase):
-    def test_fractional_qty_matches_the_high_envelope(self):
+    def test_fractional_qty_matches_the_crypto_envelope(self):
         qty = crypto_qty_for(50_000, 49_000, account(), 1, RULES, day_pnl=0)
-        self.assertAlmostEqual(qty, 0.5)  # 25% of 100k at $50,000
+        self.assertAlmostEqual(qty, 0.24)  # 12% of 100k at $50,000
         half = crypto_qty_for(50_000, 49_000, account(), 0.5, RULES, day_pnl=0)
-        self.assertAlmostEqual(half, 0.25)
+        self.assertAlmostEqual(half, 0.12)
 
     def test_qty_floors_to_the_increment_and_respects_minimums(self):
         self.assertEqual(quantize_qty(1.239, 0.01), 1.23)
@@ -281,8 +327,8 @@ class SizingTests(unittest.TestCase):
     def test_buying_power_and_loss_room_shrink_the_qty(self):
         tight = crypto_qty_for(100, 99, account(buying_power=1000), 1, RULES)
         self.assertAlmostEqual(tight, 10)  # buying power, not the 25% notional
-        stopped = crypto_qty_for(100, 50, account(), 1, RULES)  # $50 of risk, $5,000 room
-        self.assertAlmostEqual(stopped, 100)
+        stopped = crypto_qty_for(100, 50, account(), 1, RULES)  # $50 of risk, 3% room = $3,000
+        self.assertAlmostEqual(stopped, 60)
         no_room = crypto_qty_for(100, 99, account(), 1, RULES, day_pnl=-5000)
         self.assertEqual(no_room, 0.0)
 
@@ -327,13 +373,13 @@ class RiskTests(unittest.TestCase):
         for item in self.patches:
             item.stop()
 
-    def order(self, symbol, qty, side, price, positions=None, stop=99, rules=None, **acct):
+    def order(self, symbol, qty, side, price, positions=None, stop=98.5, rules=None, **acct):
         return self.risk.check_order(
             symbol, qty, side, price, account(**acct), positions or [],
             stop=stop, rules=rules or RULES, day_pnl=acct.get("day_pnl", 0))
 
     def test_fractional_long_is_allowed_and_shorts_are_not(self):
-        self.assertIsNone(self.order("btcusd", 0.25, "buy", 100, stop=99))
+        self.assertIsNone(self.order("btcusd", 0.25, "buy", 100, stop=98.5))
         self.assertIn("long-only", self.order("BTC/USD", 0.1, "sell", 100))
         held = [crypto_pos("BTC/USD", 0.2, 100)]
         self.assertIsNone(self.order("BTC/USD", 0.2, "sell", 100, held, stop=None))
@@ -341,7 +387,7 @@ class RiskTests(unittest.TestCase):
 
     def test_pattern_day_trader_does_not_apply(self):
         self.assertIsNone(self.order(
-            "ETH/USD", 0.5, "buy", 100, stop=99,
+            "ETH/USD", 0.5, "buy", 100, stop=98.5,
             equity=10_000, buying_power=10_000, daytrade_count=5, pattern_day_trader=True))
 
     def test_stop_side_minimums_and_the_position_cap(self):
@@ -379,16 +425,22 @@ class RiskTests(unittest.TestCase):
                                         "initial_risk": 10, "qty": 0.1, "peak": 100})
             risk.paused = True
             risk.halted_reason = "stopped"
+            risk.equity_anchor = 89792.44
+            risk.cooldowns["ETH/USD"] = datetime(2026, 12, 11, 18, 0, tzinfo=timezone.utc)
             risk.save()
             again = CryptoRisk(path)
             self.assertEqual(again.day, date(2026, 12, 11))
             self.assertEqual(again.trades_today, 1)
             self.assertEqual(again.plans["BTC/USD"]["stop"], 90)
             self.assertTrue(again.paused)
+            self.assertAlmostEqual(again.equity_anchor, 89792.44)
+            self.assertEqual(again.cooldowns["ETH/USD"], datetime(2026, 12, 11, 18, 0, tzinfo=timezone.utc))
             held = [crypto_pos("BTC/USD", 0.1, 100, unrealized=5)]
             again.new_day(date(2026, 12, 12), held)
             self.assertIsNone(again.halted_reason)
             self.assertEqual(again.trades_today, 0)
+            self.assertIsNone(again.equity_anchor)
+            self.assertIn("ETH/USD", again.cooldowns)
             self.assertEqual(again.basis["BTC/USD"], 5)
             self.assertEqual(again.day_pnl(held), 0)
             self.assertIn("BTC/USD", again.plans)
@@ -398,14 +450,14 @@ class RiskTests(unittest.TestCase):
         self.risk.day = date(2026, 12, 11)
         self.risk.trades_today = 100
         with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 0):
-            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=99))
+            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=98.5))
         with patch("config.CRYPTO_MAX_TRADES_PER_DAY", None):
-            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=99))
+            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=98.5))
         with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 3):
             self.assertIn("Max 3", self.order("BTC/USD", 0.1, "buy", 100, stop=99))
         self.risk.trades_today = 2
         with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 3):
-            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=99))
+            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=98.5))
         # Loss halt, position count, and gross exposure still apply when the cap is off.
         self.risk.trades_today = 0
         self.risk.halted_reason = "Crypto daily loss limit hit (-5.00% <= -5%)."
@@ -470,38 +522,58 @@ class RiskTests(unittest.TestCase):
                 self.assertTrue(is_increment_multiple(qty, increment))
                 self.assertFalse(is_increment_multiple(Decimal(qty) + Decimal("0.0000000004"), increment))
                 self.assertIsNone(self.order(
-                    symbol, floored, "buy", 1, stop=0.99, rules=rules,
+                    symbol, floored, "buy", 1, stop=0.985, rules=rules,
                     buying_power=1_000_000))
 
 
 class SignalTests(unittest.TestCase):
-    def test_momentum_rolling_range_and_near_miss_are_long_only(self):
-        start = at(12, 3, 0)  # Saturday 03:00 ET, outside the stock session
-        bars = [bar(start + timedelta(minutes=i), 10, 10.2, 9.9, 10) for i in range(5)]
-        bars.append(bar(start + timedelta(minutes=5), 10.4, 10.8, 10.3, 10.7))
-        now = start + timedelta(minutes=5)
+    def test_uptrend_breakout_is_full_and_fee_sized(self):
+        bars = trend_breakout(bar, volume=1000, last=100)
+        now = bars[-1]["t"]
         summary = summarize(bars, None, now=now)
-        found = signals_for("BTC/USD", bars, summary, LOOSE, now)
+        self.assertTrue(trend_allows(bars, summary))
+        found = signals_for("BTC/USD", bars, summary, now=now)
         names = {s["setup"] for s in found}
         self.assertIn("momentum", names)
         self.assertIn("rolling_range", names)
-        self.assertTrue(all(s["side"] == "long" for s in found))
+        self.assertTrue(found)
+        self.assertTrue(all(s["side"] == "long" and s["quality"] == "full" for s in found))
         full = next(s for s in found if s["setup"] == "momentum")
-        self.assertEqual(full["quality"], "full")
-        self.assertLess(full["stop"], full["entry"])
-        self.assertGreater(full["target"], full["entry"])
+        risk = full["entry"] - full["stop"]
+        reward = full["target"] - full["entry"]
+        self.assertGreaterEqual(risk / full["entry"] * 100, 1.5 - 0.02)
+        self.assertLessEqual(risk / full["entry"] * 100, 3.0 + 0.02)
+        self.assertGreaterEqual(reward / risk, 2 - 1e-6)
+        self.assertGreaterEqual(reward / full["entry"] * 100, 2.5 - 0.05)
+        self.assertGreater(reward / full["entry"] * 100, 0.50)
 
-        # Tag the range high from underneath. 9.98 vs a 10.00 high is inside the near band.
-        bars = [bar(start + timedelta(minutes=i), 10, 10, 9.9, 9.95) for i in range(4)]
-        bars.append(bar(start + timedelta(minutes=4), 9.96, 9.99, 9.9, 9.98))
+    def test_near_miss_and_downtrend_do_not_signal(self):
+        # Uptrend, then a tag of the range high from underneath. That used to be a half-size near.
+        bars = trend_breakout(bar, volume=1000, last=100)
+        prior_high = max(b["h"] for b in bars[:-1])
+        last = bars[-1]
+        last["c"] = prior_high * 0.999
+        last["h"] = prior_high * 0.9995
+        last["l"] = last["c"] * 0.998
+        last["o"] = last["c"]
+        now = last["t"]
         summary = summarize(bars, None, now=now)
-        near = [s for s in signals_for("BTC/USD", bars, summary, LOOSE, now)
-                if s["setup"] == "rolling_range"]
-        self.assertEqual(near[0]["quality"], "near")
-        self.assertEqual(near[0]["size_factor"], 0.5)
-        self.assertEqual(
-            [s for s in signals_for("BTC/USD", bars, summary, STRICT, now) if s["quality"] == "near"],
-            [])
+        params = dict(LOOSE, allow_near=True, near_pct=0.3, min_rvol=0, require_trend=True)
+        near = [s for s in signals_for("BTC/USD", bars, summary, params, now) if s["quality"] == "near"]
+        self.assertEqual(near, [])
+        self.assertNotIn("rolling_range", {s["setup"] for s in signals_for("BTC/USD", bars, summary, params, now)})
+
+        down = []
+        start = at(12, 0, 15)
+        price = 100.0
+        for i in range(48):
+            close = price * (1 - 0.004)
+            down.append(bar(start + timedelta(minutes=15 * i), price, price * 1.001, close * 0.999, close, 1000))
+            price = close
+        now = down[-1]["t"]
+        summary = summarize(down, None, now=now)
+        self.assertFalse(trend_allows(down, summary))
+        self.assertEqual(signals_for("ETH/USD", down, summary, now=now), [])
 
     def test_breakdown_does_not_create_a_short(self):
         start = at(12, 4, 0)
@@ -513,27 +585,16 @@ class SignalTests(unittest.TestCase):
         self.assertTrue(all(s["side"] == "long" for s in found))
         self.assertNotIn("short", {s["side"] for s in found})
 
-    def test_vwap_reclaim_mean_reversion_and_ema_cross(self):
-        reclaim = [bar(at(11, 1, 0), 10, 10, 10, 10), bar(at(11, 1, 1), 12, 12, 12, 12)]
-        now = at(11, 1, 1)
-        summary = summarize(reclaim, None, now=now)
-        self.assertIn("vwap", {s["setup"] for s in signals_for("SOL/USD", reclaim, summary, LOOSE, now)})
-
-        bars = [bar(at(11, 2, i), 100, 100.5, 99.5, 100) for i in range(8)]
-        bars.append(bar(at(11, 2, 8), 100, 100, 96, 96))
-        bars.append(bar(at(11, 2, 9), 96, 98, 96, 97))
+    def test_below_vwap_is_not_a_long(self):
+        bars = [bar(at(11, 2, i), 100, 100.5, 99.5, 100, 1000) for i in range(8)]
+        bars.append(bar(at(11, 2, 8), 100, 100, 96, 96, 1000))
+        bars.append(bar(at(11, 2, 9), 96, 98, 96, 97, 1000))
         now = at(11, 2, 9)
         summary = summarize(bars, None, now=now)
         self.assertLess(summary["last"], summary["vwap"])
         names = {s["setup"] for s in signals_for("DOGE/USD", bars, summary, LOOSE, now)}
-        self.assertIn("mean_reversion", names)
-
-        flat = [bar(at(11, 10, i), 100, 100.2, 99.8, 100) for i in range(30)]
-        flat.append(bar(at(11, 10, 30), 108, 112, 107, 110))
-        now = at(11, 10, 30)
-        summary = summarize(flat, None, now=now)
-        names = {s["setup"] for s in signals_for("LINK/USD", flat, summary, LOOSE, now)}
-        self.assertIn("ema_cross", names)
+        self.assertNotIn("mean_reversion", names)
+        self.assertEqual(names, set())
 
     def test_saturday_bars_count_and_friday_does_not_set_vwap(self):
         friday = bar(at(11, 23, 0), 1, 1, 1, 1)
@@ -544,16 +605,27 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(summary["last"], 2)
         self.assertEqual(summary["vwap"], 2)
 
-    def test_trail_never_loosens_or_crosses_the_price(self):
-        plan = {"entry": 100, "stop": 90, "initial_stop": 90, "initial_risk": 10, "peak": 100}
-        ratchet_stop(plan, 112)
-        self.assertAlmostEqual(plan["stop"], 102)
-        ratchet_stop(plan, 105)
-        self.assertAlmostEqual(plan["stop"], 102)
-        self.assertLess(plan["stop"], 105)
-        stop, limit = stop_limit_prices(plan["stop"], 0.01)
+    def test_trail_waits_until_the_trade_clears_fees(self):
+        plan = {"entry": 100, "stop": 98.5, "initial_stop": 98.5, "initial_risk": 1.5, "peak": 100}
+        ratchet_stop(plan, 100.8)  # +0.8% is still inside fees and spread
+        self.assertAlmostEqual(plan["stop"], 98.5)
+        self.assertAlmostEqual(plan["peak"], 100.8)
+        ratchet_stop(plan, 101.3)  # +1.3% arms the trail, one risk behind the peak
+        self.assertAlmostEqual(plan["stop"], 99.8)
+        self.assertLess(plan["stop"], 101.3)
+        ratchet_stop(plan, 100.9)  # pullback does not loosen it
+        self.assertAlmostEqual(plan["stop"], 99.8)
+        self.assertAlmostEqual(plan["peak"], 101.3)
+
+        wide = {"entry": 100, "stop": 90, "initial_stop": 90, "initial_risk": 10, "peak": 100}
+        ratchet_stop(wide, 112)
+        self.assertAlmostEqual(wide["stop"], 102)
+        ratchet_stop(wide, 105)
+        self.assertAlmostEqual(wide["stop"], 102)
+        stop, limit = stop_limit_prices(wide["stop"], 0.01)
         self.assertLess(limit, stop)
         self.assertGreater(limit, 0)
+        self.assertLess(stop - limit, stop * 0.01)
 
     def test_clock_deadlines_accept_a_string_without_comparing_time_to_str(self):
         now = datetime(2026, 12, 11, 20, 55, tzinfo=timezone.utc)  # 15:55 ET
@@ -593,7 +665,10 @@ class LoopTests(unittest.TestCase):
         return CryptoTrader(broker, risk=risk), broker
 
     def test_saturday_night_and_the_stock_close_still_trade(self):
-        trader, broker = self.trader([signal("BTC/USD"), signal("ETH/USD", score=70, entry=50, stop=49, target=51.5)])
+        trader, broker = self.trader([
+            signal("BTC/USD"),
+            signal("ETH/USD", score=70, entry=50, stop=49, target=52.5),
+        ])
         saturday = datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc)  # 03:00 ET
         delay = trader.step(saturday)
         self.assertEqual(delay, 60)
@@ -613,14 +688,15 @@ class LoopTests(unittest.TestCase):
         self.assertNotIn("close_all", broker.events)
         self.assertNotIn("close_equities", broker.events)
 
-    def test_flat_book_logs_a_fallback_and_near_signals_are_half_size(self):
+    def test_near_and_flat_book_do_not_force_a_buy(self):
         trader, broker = self.trader([signal("BTC/USD", factor=0.5, score=60)])
         logs = []
         with patch("agent.log", lambda kind, **data: logs.append(kind)):
             trader.cycle(datetime(2026, 12, 13, 4, 0, tzinfo=timezone.utc))
-        self.assertIn("crypto_fallback", logs)
-        self.assertEqual(broker.events[0][0], "market")
-        self.assertAlmostEqual(broker.events[0][2], 125)  # half of 25% of 100k at $100
+        self.assertNotIn("crypto_fallback", logs)
+        self.assertNotIn("crypto_trade", logs)
+        self.assertFalse(any(e[0] == "market" for e in broker.events))
+        self.assertEqual(trader.risk.trades_today, 0)
 
     def test_stop_and_target_close_the_position(self):
         held = [crypto_pos("BTC/USD", 0.2, 100)]
@@ -683,14 +759,17 @@ class LoopTests(unittest.TestCase):
 
         book.crypto_market_order = market_order
         trader = CryptoTrader(book, risk=CryptoRisk(state_path=None))
-        # Near-misses are half size. A zeroed volume fails this gate and must not buy full.
-        params = dict(LOOSE, min_rvol=0.5, min_rvol_near=0.5, momentum_bars=5, rolling_range_bars=30)
-        with patch("config.SIGNALS", params):
-            trader.cycle(at(12, 3, 5))
+        when = bars[-1].timestamp
+        trader.cycle(when)
         markets = [e for e in book.events if e[0] == "market"]
         self.assertEqual([e[1] for e in markets], ["BTC/USD"])
         self.assertEqual(markets[0][3], "buy")
-        self.assertGreater(markets[0][2], 2000)  # full 25% size, not the 0.5 near-miss
+        self.assertGreater(markets[0][2], 1000)
+        plan = trader.risk.plans["BTC/USD"]
+        risk = plan["entry"] - plan["stop"]
+        reward = plan["target"] - plan["entry"]
+        self.assertGreaterEqual(risk / plan["entry"] * 100, 1.49)
+        self.assertGreaterEqual(reward / risk, 2 - 1e-6)
         self.assertGreater(trader.last["signals"], 0)
         self.assertIn("BTC/USD", trader.risk.plans)
         stops = [e for e in book.events if e[0] == "stop_limit"]
@@ -754,7 +833,7 @@ class LoopTests(unittest.TestCase):
         cash = 10967.11
         price = 10
         trader, broker = self.trader([
-            signal("BTC/USD", entry=price, stop=price - 0.1, target=price + 0.2),
+            signal("BTC/USD", entry=price, stop=price * 0.985, target=price * 1.0375),
         ])
         broker.account_state = account(equity=equity, cash=cash, buying_power=200_000)
         when = datetime(2026, 12, 12, 18, 0, tzinfo=timezone.utc)
@@ -770,8 +849,8 @@ class LoopTests(unittest.TestCase):
 
     def test_later_buy_in_the_cycle_sees_cash_already_reserved(self):
         trader, broker = self.trader([
-            signal("BTC/USD", score=90, entry=100, stop=99, target=101.5),
-            signal("ETH/USD", score=80, entry=100, stop=99, target=101.5),
+            signal("BTC/USD", score=90, entry=100, stop=98.5, target=103.75),
+            signal("ETH/USD", score=80, entry=100, stop=98.5, target=103.75),
         ])
         broker.account_state = account(equity=100_000, cash=25_000, buying_power=200_000)
         broker.rules = dict(RULES, min_notional=500)
@@ -786,7 +865,7 @@ class LoopTests(unittest.TestCase):
     def test_insufficient_usd_from_the_broker_does_not_retry_the_cycle(self):
         trader, broker = self.trader([
             signal("BTC/USD", score=90),
-            signal("ETH/USD", score=80, entry=50, stop=49, target=51.5),
+            signal("ETH/USD", score=80, entry=50, stop=49, target=52.5),
         ])
         broker.account_state = account(cash=100_000, buying_power=200_000)
 
@@ -916,7 +995,7 @@ class BrokerCryptoTests(unittest.TestCase):
         broker._crypto_assets = {}
         rows = broker.crypto_watchlist_snapshot(["btcusd"], now=at(12, 3, 1))
         self.assertEqual(seen["bars"].symbol_or_symbols, ["BTC/USD"])
-        self.assertEqual(seen["bars"].timeframe.amount, 1)
+        self.assertEqual(seen["bars"].timeframe.amount, 15)
         self.assertEqual(seen["bars"].timeframe.unit, TimeFrameUnit.Minute)
         self.assertEqual(seen["quotes"].symbol_or_symbols, ["BTC/USD"])
         self.assertEqual(rows[0]["symbol"], "BTC/USD")
@@ -954,10 +1033,10 @@ class BrokerCryptoTests(unittest.TestCase):
 
     def _scored_snapshot(self, bars):
         # Full setups need rel_volume. int(0.4) == 0 makes that None and blocks them.
-        params = dict(LOOSE, min_rvol=0.5, min_rvol_near=0.5, momentum_bars=5, rolling_range_bars=30)
         broker = crypto_data_broker(bars)
-        with patch("config.SIGNALS", params):
-            return broker.crypto_watchlist_snapshot(["btcusd"], now=at(12, 3, 5))
+        last = bars[-1]
+        when = last.timestamp if hasattr(last, "timestamp") else last["t"]
+        return broker.crypto_watchlist_snapshot(["btcusd"], now=when)
 
     def _assert_fractional_breakout(self, rows):
         self.assertEqual(rows[0]["symbol"], "BTC/USD")
@@ -1285,6 +1364,154 @@ class DashboardTests(unittest.TestCase):
                 thread.join(2)
         self.assertEqual([thread.name for thread in threads], ["equities"])
         self.assertEqual(started, ["equities"])
+
+
+class FeeAwareTests(unittest.TestCase):
+    """The Dec 12 bleed: 0.15% stops, near-miss churn, and a halt that ignored fees."""
+
+    def test_incident_stop_is_widened_past_round_trip_fees(self):
+        price = 47685.31
+        start = at(12, 6, 0)
+        bars = [bar(start + timedelta(minutes=15 * i), price, price + 5, price - 5, price, 10)
+                for i in range(30)]
+        params = {
+            "min_stop_pct": 1.5, "max_stop_pct": 3.0, "atr_mult": 1.5, "atr_period": 14,
+            "min_reward_risk": 2.0, "target_r": 2.5, "min_target_pct": 2.5,
+            "taker_fee_pct": 0.25, "spread_buffer_pct": 0.10,
+        }
+        stop, target = stop_and_target(price, price * 0.998, bars, params)
+        risk = price - stop
+        reward = target - price
+        self.assertGreaterEqual(risk / price * 100, 1.5 - 0.02)
+        self.assertLessEqual(risk / price * 100, 3.0 + 0.02)
+        self.assertGreaterEqual(reward / risk, 2 - 1e-6)
+        self.assertGreaterEqual(reward / price * 100, 2.5 - 0.05)
+        self.assertGreater(reward / price * 100, 0.25 * 2 + 0.10)
+        # The live order was stop 47613.78 (0.15%) and target 47792.60 (0.225%).
+        self.assertGreater(risk, price - 47613.78)
+        self.assertGreater(reward, 47792.60 - price)
+        self.assertAlmostEqual(atr(bars, 14), 10, delta=1)
+
+    def test_stop_caps_when_atr_is_wide_and_skips_a_far_level(self):
+        price = 100.0
+        start = at(12, 4, 0)
+        wide = [bar(start + timedelta(minutes=15 * i), 100, 110, 90, 100, 5) for i in range(30)]
+        params = {
+            "min_stop_pct": 1.5, "max_stop_pct": 3.0, "atr_mult": 1.5, "atr_period": 14,
+            "min_reward_risk": 2.0, "target_r": 2.5, "min_target_pct": 2.5,
+            "taker_fee_pct": 0.25, "spread_buffer_pct": 0.10,
+        }
+        stop, target = stop_and_target(price, 99.5, wide, params)
+        self.assertAlmostEqual((price - stop) / price * 100, 3.0, delta=0.05)
+        self.assertGreaterEqual((target - price) / (price - stop), 2)
+        self.assertEqual(stop_and_target(price, 95, wide, params), (None, None))
+
+    def test_wide_spread_blocks_the_setup(self):
+        bars = trend_breakout(bar, volume=1000, last=100)
+        now = bars[-1]["t"]
+        summary = summarize(bars, {"bid": 99, "ask": 101}, now=now)
+        self.assertGreater((101 - 99) / 100 * 100, 0.20)
+        self.assertEqual(signals_for("BTC/USD", bars, summary, now=now), [])
+
+
+class ChurnAndHaltTests(unittest.TestCase):
+    def setUp(self):
+        self.patches = [
+            patch("config.CRYPTO_WATCHLIST", ["BTC/USD", "ETH/USD"]),
+            patch("config.CRYPTO_MAX_POSITION_PCT", 12),
+            patch("config.CRYPTO_MAX_OPEN_POSITIONS", 3),
+            patch("config.CRYPTO_MAX_GROSS_EXPOSURE_PCT", 40),
+            patch("config.CRYPTO_MAX_TRADES_PER_DAY", 12),
+            patch("config.CRYPTO_DAILY_LOSS_LIMIT_PCT", 3),
+            patch("config.CRYPTO_ENTRIES_PER_CYCLE", 1),
+            patch("config.CRYPTO_MIN_NOTIONAL", 1),
+            patch("config.CRYPTO_COOLDOWN_MINUTES", 30),
+            patch("config.CRYPTO_MIN_STOP_PCT", 1.5),
+            patch("config.CRYPTO_MAX_STOP_PCT", 3.0),
+            patch("config.CRYPTO_MIN_REWARD_RISK", 2.0),
+            patch("config.CRYPTO_MIN_TARGET_PCT", 2.5),
+            patch("agent.log"),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    def trader(self, rows=None, positions=None):
+        return CryptoTrader(FakeCrypto(positions, rows), risk=CryptoRisk(state_path=None))
+
+    def test_incident_stop_is_rejected_by_the_order_gate(self):
+        risk = CryptoRisk(state_path=None)
+        reason = risk.check_order(
+            "BTC/USD", 0.05, "buy", 47685.31, account(equity=89_792.44, cash=89_792.44),
+            [], stop=47613.78, target=47792.60, rules=RULES)
+        self.assertIn("minimum", reason.lower())
+
+    def test_stop_out_cools_the_symbol_down(self):
+        held = [crypto_pos("BTC/USD", 0.2, 100)]
+        held[0]["price"] = 90
+        trader = self.trader([], held)
+        start = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        trader.risk.day = date(2026, 12, 12)
+        trader.risk.plans["BTC/USD"] = {
+            "entry": 100, "stop": 98.5, "initial_stop": 98.5, "initial_risk": 1.5,
+            "target": 103.75, "peak": 100, "qty": 0.2, "resting_stop": None,
+        }
+        trader.cycle(start)
+        self.assertNotIn("BTC/USD", trader.risk.plans)
+        self.assertIn("BTC/USD", trader.risk.cooldowns)
+
+        trader.broker.rows = [signal("BTC/USD")]
+        logs = []
+        with patch("agent.log", lambda kind, **data: logs.append((kind, data))):
+            trader.cycle(start + timedelta(minutes=1))
+        self.assertFalse(any(e[0] == "market" for e in trader.broker.events))
+        self.assertTrue(any(kind == "crypto_blocked" and "cooling down" in data.get("why", "")
+                            for kind, data in logs))
+
+        trader.cycle(start + timedelta(minutes=31))
+        self.assertTrue(any(e[0] == "market" and e[1] == "BTC/USD" for e in trader.broker.events))
+
+    def test_equity_drop_halts_when_mark_pnl_undercounts_fees(self):
+        trader = self.trader([])
+        trader.broker.account_state = account(equity=89_792.44, cash=89_792.44)
+        start = datetime(2026, 12, 12, 11, 46, tzinfo=timezone.utc)  # 06:46 ET
+        trader.cycle(start)
+        self.assertIsNone(trader.risk.halted_reason)
+        self.assertAlmostEqual(trader.risk.equity_anchor, 89_792.44)
+        # The live log's crypto_day_pnl. Real equity was already down ~12.8%.
+        trader.risk.realized_today = -3971.72
+        trader.broker.account_state = account(equity=78_329.68, cash=78_329.68)
+        trader.broker.rows = [signal("BTC/USD")]
+        trader.cycle(start + timedelta(hours=1))
+        self.assertTrue(trader.risk.halted_reason)
+        self.assertLess(trader.day_pnl, -10_000)
+        self.assertAlmostEqual(trader.day_pnl, 78_329.68 - 89_792.44, delta=1)
+        self.assertFalse(any(e[0] == "market" for e in trader.broker.events))
+
+    def test_stock_pnl_is_not_charged_to_the_crypto_halt(self):
+        stock = {"symbol": "AAPL", "qty": 10, "side": "long", "asset_class": "us_equity",
+                 "market_value": 20_000, "unrealized_pnl": 0.0, "price": 100, "avg_entry": 100}
+        trader = self.trader([], [stock])
+        trader.broker.account_state = account(equity=100_000, cash=80_000)
+        start = datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)
+        trader.cycle(start)
+        stock["unrealized_pnl"] = -4000
+        trader.broker.account_state = account(equity=96_000, cash=80_000)
+        trader.broker.rows = [signal("BTC/USD")]
+        trader.cycle(start + timedelta(minutes=5))
+        self.assertIsNone(trader.risk.halted_reason)
+        self.assertAlmostEqual(trader.day_pnl, 0, delta=1)
+        self.assertTrue(any(e[0] == "market" for e in trader.broker.events))
+
+        trader.broker.events.clear()
+        trader.broker.account_state = account(equity=90_000, cash=74_000)
+        trader.cycle(start + timedelta(minutes=6))
+        self.assertTrue(trader.risk.halted_reason)
+        self.assertLess(trader.day_pnl, -5_000)
+        self.assertFalse(any(e[0] == "market" for e in trader.broker.events))
 
 
 class PriceRoundTests(unittest.TestCase):

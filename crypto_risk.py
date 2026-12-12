@@ -1,20 +1,28 @@
 """Risk limits for the 24/7 crypto book.
 
-The size, concurrency, and gross caps match the stock aggression profile
-(25% / 8 names / 150% gross / 5% daily loss on high) but they apply to crypto
-positions only. On high aggression the daily open cap is unlimited unless
-CRYPTO_MAX_TRADES_PER_DAY is set. Crypto is long-only, fractional, and not
-subject to the pattern-day-trader rule. The daily loss is the crypto book's
-own P&L over the current ET calendar day, including nights and weekends, not
-Alpaca's equity-session day P&L.
+Size, concurrency, and the daily loss halt are crypto's own caps. They do
+not follow the stock aggression profile. Crypto is long-only, fractional,
+and not subject to the pattern-day-trader rule.
+
+The daily loss is the worse of two numbers over the current ET day, nights
+and weekends included:
+
+* mark-to-market of crypto positions plus realized closes
+* the change in account equity since the day's anchor, minus the stock
+  book's own P&L
+
+The equity figure is what catches taker fees and slippage. Mark-to-market
+alone reported about -4% on the morning the account was actually down about
+-13%. Alpaca's equity-session day P&L is not used.
 """
 import json
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 
 import config
 from clocks import ET as _ET
+from clocks import as_datetime
 from config import is_crypto_position, normalize_crypto_symbol
 
 # Used when an asset lookup did not return a trade increment. Alpaca crypto
@@ -299,6 +307,27 @@ def _held_qty(pos):
     return qty
 
 
+def _stock_unrealized(positions):
+    """Symbol -> unrealized P&L for non-crypto positions. Crypto is excluded."""
+    out = {}
+    for pos in positions or []:
+        if is_crypto_position(pos):
+            continue
+        sym = str(pos.get("symbol") or "").upper()
+        if not sym:
+            continue
+        out[sym] = float(pos.get("unrealized_pnl") or 0)
+    return out
+
+
+def _as_dt(value):
+    if isinstance(value, datetime):
+        return as_datetime(value)
+    if isinstance(value, str) and value:
+        return as_datetime(value)
+    return None
+
+
 class CryptoRisk:
     def __init__(self, state_path=None):
         self.state_path = state_path
@@ -309,6 +338,12 @@ class CryptoRisk:
         self.halted_reason = None
         self.plans = {}  # symbol -> stop / target / entry / peak
         self.paused = False
+        self.equity_anchor = None
+        self.stock_basis = {}
+        self.stock_realized = 0.0
+        self._stock_last = {}
+        self.cooldowns = {}  # symbol -> aware datetime
+        self.pnl_detail = {}
         if state_path:
             self.load()
 
@@ -317,6 +352,8 @@ class CryptoRisk:
 
         Positions that were already open are baselined at their current
         unrealized P&L so only movement after the roll counts toward the halt.
+        The equity anchor is cleared so the next account snapshot starts the
+        fee-inclusive counter. Per-symbol cooldowns keep their clock.
         """
         day = _trading_day(day)
         if day == self.day:
@@ -326,6 +363,11 @@ class CryptoRisk:
         self.realized_today = 0.0
         self.halted_reason = None
         self.basis = {}
+        self.equity_anchor = None
+        self.stock_basis = {}
+        self.stock_realized = 0.0
+        self._stock_last = {}
+        self.pnl_detail = {}
         for pos in positions or []:
             if not is_crypto_position(pos):
                 continue
@@ -343,11 +385,87 @@ class CryptoRisk:
             pnl += float(pos.get("unrealized_pnl") or 0) - float(self.basis.get(sym, 0) or 0)
         return pnl
 
-    def check_daily_loss(self, positions, equity):
-        """Halt new crypto opens when the crypto book is through its own daily limit."""
+    def note_equity(self, equity, positions):
+        """Anchor account equity for the ET day and split off stock P&L.
+
+        The first snapshot of the day (or the first one after a restart that
+        has no anchor) records equity and the stock book's unrealized P&L.
+        Later snapshots return the equity change minus the stock book's own
+        change, which leaves crypto fills, fees, and slippage.
+        """
         equity = float(equity or 0)
-        pnl = self.day_pnl(positions)
-        pct = (pnl / equity * 100) if equity else 0.0
+        stocks = _stock_unrealized(positions)
+        if self.equity_anchor is None:
+            self.equity_anchor = equity
+            self.stock_basis = {sym: float(unreal) for sym, unreal in stocks.items()}
+            self._stock_last = dict(self.stock_basis)
+            self.pnl_detail = {
+                "attributed": 0.0, "stock_pnl": 0.0, "equity_change": 0.0,
+                "anchor": self.equity_anchor, "mark": None,
+            }
+            return self.pnl_detail
+        if not self._stock_last and not self.stock_basis:
+            self.stock_basis = {sym: float(unreal) for sym, unreal in stocks.items()}
+            self._stock_last = dict(self.stock_basis)
+        self._roll_closed_stocks(stocks)
+        stock_pnl = float(self.stock_realized)
+        for sym, unreal in stocks.items():
+            stock_pnl += float(unreal) - float(self.stock_basis.get(sym, 0) or 0)
+        equity_change = equity - float(self.equity_anchor)
+        self.pnl_detail = {
+            "attributed": equity_change - stock_pnl,
+            "stock_pnl": stock_pnl,
+            "equity_change": equity_change,
+            "anchor": float(self.equity_anchor),
+            "mark": self.pnl_detail.get("mark") if self.pnl_detail else None,
+        }
+        return self.pnl_detail
+
+    def _roll_closed_stocks(self, stocks):
+        """A stock that disappeared is booked at its last unrealized P&L."""
+        for sym in list(self._stock_last):
+            if sym in stocks:
+                continue
+            last_u = float(self._stock_last[sym])
+            base = float(self.stock_basis.pop(sym, 0) or 0)
+            self.stock_realized += last_u - base
+        for sym in stocks:
+            self.stock_basis.setdefault(sym, 0.0)
+        self._stock_last = {sym: float(unreal) for sym, unreal in stocks.items()}
+
+    def current_pnl(self, positions):
+        """Worse of mark-to-market and the fee-inclusive equity change.
+
+        Closes since the last equity snapshot move the mark. The equity
+        number is shifted by that same amount so a stop-out this cycle
+        shrinks the room before the next account pull.
+        """
+        mark = self.day_pnl(positions)
+        detail = self.pnl_detail or {}
+        if "attributed" not in detail or detail.get("anchor") is None:
+            return mark
+        anchor_mark = detail.get("mark")
+        if anchor_mark is None:
+            anchor_mark = mark
+        attributed = float(detail["attributed"]) + (mark - float(anchor_mark))
+        return min(mark, attributed)
+
+    def check_daily_loss(self, positions, equity, all_positions=None):
+        """Halt when real crypto P&L, fees included, is through the daily limit.
+
+        `positions` is the crypto book (mark-to-market). `all_positions`
+        includes stocks so their P&L is not charged to crypto. When the
+        caller only has the crypto book, stock P&L is treated as flat.
+        """
+        if all_positions is None:
+            all_positions = positions
+        mark = self.day_pnl(positions)
+        detail = self.note_equity(equity, all_positions)
+        detail["mark"] = mark
+        self.pnl_detail = detail
+        pnl = min(mark, float(detail["attributed"]))
+        anchor = float(detail.get("anchor") or equity or 0)
+        pct = (pnl / anchor * 100) if anchor else 0.0
         limit = config.CRYPTO_DAILY_LOSS_LIMIT_PCT
         if pct <= -limit:
             self.halted_reason = (
@@ -359,20 +477,54 @@ class CryptoRisk:
         sym = normalize_crypto_symbol(symbol)
         self.plans[sym] = dict(plan)
         self.basis.setdefault(sym, 0.0)
+        self.cooldowns.pop(sym, None)
         self.trades_today += 1
 
-    def record_close(self, symbol, realized_pnl):
-        """Count only the piece of P&L earned after the ET day boundary."""
+    def record_close(self, symbol, realized_pnl, now=None):
+        """Count only the piece of P&L earned after the ET day boundary.
+
+        The close also starts the per-symbol cooldown so the next cycle
+        cannot buy the same pair back.
+        """
         sym = normalize_crypto_symbol(symbol)
         basis = float(self.basis.pop(sym, 0.0) or 0.0)
         self.realized_today += float(realized_pnl) - basis
         self.plans.pop(sym, None)
+        self._start_cooldown(sym, now)
+
+    def _start_cooldown(self, symbol, now=None):
+        try:
+            minutes = int(config.CRYPTO_COOLDOWN_MINUTES or 0)
+        except (TypeError, ValueError):
+            minutes = 0
+        if minutes <= 0:
+            return
+        when = as_datetime(now or datetime.now(timezone.utc))
+        self.cooldowns[symbol] = when + timedelta(minutes=minutes)
+
+    def cooldown_reason(self, symbol, now=None):
+        """None when the symbol may be bought. Otherwise a short reason."""
+        sym = normalize_crypto_symbol(symbol)
+        until = self.cooldowns.get(sym)
+        if until is None:
+            return None
+        until = _as_dt(until)
+        if until is None:
+            self.cooldowns.pop(sym, None)
+            return None
+        self.cooldowns[sym] = until
+        when = as_datetime(now or datetime.now(timezone.utc))
+        if when >= until:
+            self.cooldowns.pop(sym, None)
+            return None
+        remaining = int((until - when).total_seconds() // 60) + 1
+        return f"{sym} is cooling down for {remaining} more minute(s) after an exit."
 
     def clear_plans(self):
         self.plans = {}
 
     def check_order(self, symbol, qty, side, price, account, positions, stop=None, rules=None,
-                    day_pnl=None, reserved_usd=0.0):
+                    day_pnl=None, reserved_usd=0.0, now=None, target=None):
         """Return None if allowed, or a reason string. Closes skip the open caps.
 
         Pattern-day-trader checks are intentionally absent. Shorts are always rejected.
@@ -413,6 +565,9 @@ class CryptoRisk:
 
         if self.halted_reason:
             return self.halted_reason
+        cooling = self.cooldown_reason(symbol, now)
+        if cooling:
+            return cooling
         if account.get("trading_blocked") or account.get("account_blocked"):
             return "Account is blocked from trading."
         cap = daily_trade_cap()
@@ -453,9 +608,9 @@ class CryptoRisk:
         if gross > gross_cap + 1e-6:
             return (f"Crypto gross exposure would be ${gross:,.0f}, over the "
                     f"{config.CRYPTO_MAX_GROSS_EXPOSURE_PCT:g}% cap of ${gross_cap:,.0f}.")
-        return self._check_stop(price, qty, stop, account, day_pnl)
+        return self._check_stop(price, qty, stop, account, day_pnl, target=target)
 
-    def _check_stop(self, price, qty, stop, account, day_pnl=None):
+    def _check_stop(self, price, qty, stop, account, day_pnl=None, target=None):
         if stop is None or stop == "":
             return "A stop price is required when opening a crypto long. Stops go below entry."
         try:
@@ -464,6 +619,31 @@ class CryptoRisk:
             return "Stop price must be a number."
         if not stop < price:
             return f"Long stop must be below the entry ({price:.8g}); got {stop:.8g}."
+        dist_pct = (price - stop) / price * 100
+        floor = float(config.CRYPTO_MIN_STOP_PCT or 0)
+        ceiling = float(config.CRYPTO_MAX_STOP_PCT or 0)
+        if floor > 0 and dist_pct + 1e-4 < floor:
+            return (f"Stop is {dist_pct:.2f}% away, under the {floor:g}% minimum. "
+                    "That is inside fees and the spread.")
+        if ceiling > 0 and dist_pct > ceiling + 0.02:
+            return f"Stop is {dist_pct:.2f}% away, over the {ceiling:g}% maximum."
+        if target not in (None, ""):
+            try:
+                target = float(target)
+            except (TypeError, ValueError):
+                return "Target price must be a number."
+            reward = target - price
+            risk = price - stop
+            min_rr = float(config.CRYPTO_MIN_REWARD_RISK or 0)
+            if risk <= 0 or (min_rr and reward + 1e-9 < min_rr * risk):
+                ratio = (reward / risk) if risk else 0
+                return f"Target is {ratio:.2f}R, under the {min_rr:g}R minimum."
+            min_target = max(
+                float(config.CRYPTO_MIN_TARGET_PCT or 0), config.round_trip_cost_pct())
+            reward_pct = reward / price * 100
+            if min_target and reward_pct + 1e-4 < min_target:
+                return (f"Target is {reward_pct:.2f}% away, under the {min_target:g}% "
+                        "needed to clear round-trip fees and spread.")
         equity = float(account.get("equity") or 0)
         # Room is the crypto book's remaining daily budget. Stock day P&L is a
         # different book and is not subtracted here.
@@ -476,6 +656,14 @@ class CryptoRisk:
                     f"room of ${max(room, 0):,.2f}.")
         return None
 
+    def _cooldown_dump(self):
+        out = {}
+        for sym, until in self.cooldowns.items():
+            when = _as_dt(until)
+            if when is not None:
+                out[normalize_crypto_symbol(sym)] = when.isoformat()
+        return out
+
     def snapshot(self):
         return {
             "day": self.day.isoformat() if self.day else None,
@@ -484,6 +672,8 @@ class CryptoRisk:
             "halted_reason": self.halted_reason,
             "paused": self.paused,
             "plans": self.plans,
+            "equity_anchor": self.equity_anchor,
+            "cooldowns": self._cooldown_dump(),
         }
 
     def save(self):
@@ -497,6 +687,11 @@ class CryptoRisk:
             "halted_reason": self.halted_reason,
             "paused": self.paused,
             "plans": self.plans,
+            "equity_anchor": self.equity_anchor,
+            "stock_basis": self.stock_basis,
+            "stock_realized": self.stock_realized,
+            "stock_last": self._stock_last,
+            "cooldowns": self._cooldown_dump(),
         }
         tmp = self.state_path + ".tmp"
         with open(tmp, "w") as f:
@@ -519,3 +714,15 @@ class CryptoRisk:
         self.halted_reason = payload.get("halted_reason")
         self.paused = bool(payload.get("paused"))
         self.plans = payload.get("plans") or {}
+        anchor = payload.get("equity_anchor")
+        self.equity_anchor = float(anchor) if anchor not in (None, "") else None
+        self.stock_basis = {
+            str(k).upper(): float(v) for k, v in (payload.get("stock_basis") or {}).items()}
+        self.stock_realized = float(payload.get("stock_realized") or 0)
+        self._stock_last = {
+            str(k).upper(): float(v) for k, v in (payload.get("stock_last") or {}).items()}
+        self.cooldowns = {}
+        for sym, raw in (payload.get("cooldowns") or {}).items():
+            when = _as_dt(raw)
+            if when is not None:
+                self.cooldowns[normalize_crypto_symbol(sym)] = when

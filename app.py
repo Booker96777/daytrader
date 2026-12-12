@@ -120,15 +120,7 @@ def crypto_payload(positions, trader):
 
 
 def _crypto_limits():
-    return {
-        "max_position_pct": config.CRYPTO_MAX_POSITION_PCT,
-        "max_positions": config.CRYPTO_MAX_OPEN_POSITIONS,
-        "gross_pct": config.CRYPTO_MAX_GROSS_EXPOSURE_PCT,
-        "max_trades": config.CRYPTO_MAX_TRADES_PER_DAY,
-        "daily_loss_pct": config.CRYPTO_DAILY_LOSS_LIMIT_PCT,
-        "entries_per_cycle": config.CRYPTO_ENTRIES_PER_CYCLE,
-        "min_notional": config.CRYPTO_MIN_NOTIONAL,
-    }
+    return config.crypto_limits()
 
 
 def _record_crypto_closes(trader, positions):

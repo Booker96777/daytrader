@@ -681,10 +681,22 @@ class Broker:
             out[s] = {"symbol": s, "bid": bid, "ask": ask}
         return out
 
-    def _fetch_crypto_bars(self, symbols, minutes=1, hours=36):
+    def _crypto_bar_minutes(self):
+        try:
+            minutes = int(config.CRYPTO_BAR_MINUTES)
+        except (TypeError, ValueError):
+            minutes = 15
+        return minutes if minutes > 0 else 15
+
+    def _fetch_crypto_bars(self, symbols, minutes=None, hours=None):
         symbols = [config.normalize_crypto_symbol(s) for s in symbols if config.is_crypto_symbol(s)]
         if not symbols:
             return {}
+        if minutes is None:
+            minutes = self._crypto_bar_minutes()
+        if hours is None:
+            # Enough higher-timeframe bars for the slow EMA and ATR to settle.
+            hours = max(72, int((minutes * 120) / 60) + 1)
         start = datetime.now(timezone.utc) - timedelta(hours=hours)
         req = CryptoBarsRequest(
             symbol_or_symbols=symbols,
@@ -694,16 +706,19 @@ class Broker:
         return {s: data.get(s, []) for s in symbols}
 
     def crypto_watchlist_snapshot(self, symbols, now=None):
-        """1-minute bars plus latest quotes, scored with the long-only crypto setups.
+        """Higher-timeframe bars plus latest quotes, scored long-only.
 
-        Alpaca's crypto client returns Bar objects. `_level_bar` is a Broker
-        method, not an attribute of the market module, and it is the equity
-        helper. Crypto bars go through `_crypto_level_bar`.
+        Signals use CRYPTO_BAR_MINUTES (15 by default), not the equity
+        1-minute profile. Alpaca's crypto client returns Bar objects.
+        `_level_bar` is the equity helper and truncates volume. Crypto bars
+        go through `_crypto_level_bar`.
         """
         symbols = [config.normalize_crypto_symbol(s) for s in symbols if config.is_crypto_symbol(s)]
-        raw = self._fetch_crypto_bars(symbols, minutes=1, hours=36)
+        minutes = self._crypto_bar_minutes()
+        raw = self._fetch_crypto_bars(symbols, minutes=minutes)
         quotes = self.crypto_quotes(symbols)
         when = now or datetime.now(timezone.utc)
+        params = config.crypto_signal_params()
         rows = []
         for s in symbols:
             rules = self.crypto_asset_rules(s)
@@ -711,7 +726,7 @@ class Broker:
             info = crypto_market.summarize(bars, quotes.get(s), now=when)
             info["symbol"] = s
             info["signals"] = [] if rules.get("tradable") is False else crypto_market.signals_for(
-                s, bars, info, config.SIGNALS, now=when, increment=rules.get("price_increment"))
+                s, bars, info, params, now=when, increment=rules.get("price_increment"))
             rows.append(info)
         return rows
 

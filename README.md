@@ -11,8 +11,8 @@ your paper balance, trade stats and the agent's thinking, and you can open it fr
 app.py          start here: equity agent, 24/7 crypto engine, and the dashboard
 agent.py        equity loop: wakes Claude during US market hours
 crypto_agent.py crypto loop: long-only, runs nights and weekends, no model calls
-crypto_market.py  24/7 VWAP, rolling range, and long-only setup scores
-crypto_risk.py  crypto size, exposure, and the ET-day loss halt
+crypto_market.py  15-minute long-only setups, ATR stops, and the trend filter
+crypto_risk.py  crypto size, cooldown, and the equity-based daily loss halt
 risk.py         hard limits every equity order must pass
 broker.py       Alpaca market data, account, equity orders, and crypto orders
 market.py       equity VWAP, opening range, and the per-symbol snapshot
@@ -137,38 +137,38 @@ overrides the profile.
 | Opening range | 30 min | 15 min | 5 min |
 | Near-miss signals | off | on, half size | on, half size |
 | 10:30 fallback | off | one reduced entry if still flat | same, and re-enter whenever flat again |
-| Crypto entries / cycle | 1 | 1 | 2 |
-| Crypto opens / day | 20 | 25 | unlimited |
-| Crypto rolling range | 60 bars | 45 bars | 30 bars |
 
-Crypto uses the same percentages and the same daily loss number. Its daily open cap is separate from `MAX_TRADES_PER_DAY`: unlimited on `high` (set `CRYPTO_MAX_TRADES_PER_DAY` to add one; `0` or `none` keeps it unlimited). Its position slots are its own, so a full stock book does not block a crypto entry. See below.
+Those rows are the stock book. Crypto does not inherit them. `MAX_POSITION_PCT`, `MAX_OPEN_POSITIONS`, `MAX_GROSS_EXPOSURE_PCT`, `MAX_TRADES_PER_DAY`, `DAILY_LOSS_LIMIT_PCT`, and `CYCLE_MINUTES` do not change the crypto engine. Crypto has its own defaults, below, and only `CRYPTO_*` variables override them. A full stock book still does not block a crypto entry: the position slots are separate.
 
 ## Crypto, 24/7
 
-`CRYPTO_ENABLED` defaults to on. Set it to `false` (or `0` / `off`) to run stocks only. `CRYPTO_CYCLE_MINUTES` defaults to the aggression profile (1 minute on `high`, 2 on `normal`, 5 on `low`). Setting `CYCLE_MINUTES` for stocks does not change the crypto cycle.
+`CRYPTO_ENABLED` defaults to on. Set it to `false` (or `0` / `off`) to run stocks only. `CRYPTO_CYCLE_MINUTES` defaults to 1 so open stops and targets are checked every minute. It does not follow `AGGRESSION` or `CYCLE_MINUTES`. Signals are not scored on those 1-minute wakes. They use `CRYPTO_BAR_MINUTES` (default 15).
 
-The crypto engine is a second thread in the same process. It does not wait for the US cash session, it does not flatten at 15:50 ET, and it does not call Claude. The equity loop can be inside a model turn and crypto still places and manages orders. The dashboard stays on the main thread.
+The crypto engine is a second thread in the same process. It does not wait for the US cash session, it does not flatten at 15:50 ET, and it does not call Claude. The equity loop can be inside a model turn and crypto still places and manages orders. The dashboard stays on the main thread. **CLOSE CRYPTO** and **RESUME CRYPTO** still flatten or resume only the crypto book.
 
 Default watchlist (`CRYPTO_WATCHLIST` overrides it). Alpaca's trading API and crypto data API both use the slash form. `BTCUSD` in the env var is normalized to `BTC/USD`.
 
-`BTC/USD, ETH/USD, SOL/USD, DOGE/USD, AVAX/USD, LINK/USD, LTC/USD, BCH/USD, UNI/USD, AAVE/USD, XRP/USD, DOT/USD`
+`BTC/USD, ETH/USD, SOL/USD, AVAX/USD, LINK/USD, DOGE/USD`
 
-Long only. Setups, scored on 1-minute crypto bars and the latest crypto quote. VWAP resets at midnight ET so overnight hours count. A near-miss is half size when the profile allows it (`normal` and `high`). From a flat book the engine takes the best signal that passes risk instead of sitting out.
+Long only, and only a **full** setup. A near-miss is not a trade. A flat book is not a reason to buy. Mean reversion under VWAP is not a trade. Every entry also has to pass the trend filter: last price above the slow EMA, the fast EMA above the slow EMA, the slow EMA rising over `CRYPTO_EMA_SLOPE_BARS` (default 3), and price at or above the ET-day VWAP. VWAP still resets at midnight ET.
 
-- **Rolling-range breakout.** Break of the prior N-bar high (N is 30 on `high`). Stop back through the level. Target 1.5R.
-- **1-minute momentum.** Break of the prior N-bar high (N is 5 on `high`). Stop just beyond it.
-- **VWAP reclaim.** Cross back above the ET-day VWAP.
-- **EMA 9/20 bullish cross** with price on the VWAP side, and an **EMA9 pullback** in an uptrend.
-- **Mean reversion** when price is stretched below VWAP and stalls. Target VWAP, via the same 1.5R target math.
-- No shorts, no opening-range clock, and no 10:30 fallback clock. The flat-book entry is the fallback, and it runs at 3am the same way it runs at noon.
+- **Rolling-range breakout.** Break of the prior N higher-timeframe bars' high (`CRYPTO_RANGE_BARS`, default 20).
+- **Momentum.** Break of the prior N bars' high (`CRYPTO_MOMENTUM_BARS`, default 8).
+- **VWAP reclaim.** Cross back above the ET-day VWAP, and only when the trend filter already agrees.
+- **EMA cross and EMA pullback.** Fast EMA crossing above the slow EMA, or a pullback to the fast EMA, with price on the VWAP side of an uptrend.
+- No shorts, no opening-range clock, and no flat-book fallback.
 
-Sizing matches stocks: 25% of equity per pair on `high`, up to 8 concurrent crypto positions, 150% gross for the crypto book, done for the day at -5%. On `high` there is no daily open cap, so the book can keep trading overnight; `low` and `normal` still stop at 20 and 25 new opens per ET day, and `CRYPTO_MAX_TRADES_PER_DAY` overrides that (`0` or `none` means unlimited). Those are dedicated caps. Stocks keep their own 8 slots, their own gross cap, and their own `MAX_TRADES_PER_DAY`. The two books together can reach twice the profile gross cap.
+Stops are sized off ATR (`CRYPTO_ATR_PERIOD` 14, `CRYPTO_ATR_MULT` 1.5) and then clamped. The floor is `CRYPTO_MIN_STOP_PCT` (1.5%) and the cap is `CRYPTO_MAX_STOP_PCT` (3%). A level further away than the cap is skipped, because a stop inside that level does not honor the setup. The target is `CRYPTO_TARGET_R` (2.5R), and it is never under `CRYPTO_MIN_REWARD_RISK` (2R) or `CRYPTO_MIN_TARGET_PCT` (2.5%). It also has to clear round-trip taker fees plus a spread buffer: `CRYPTO_TAKER_FEE_PCT` is 0.25 per side, `CRYPTO_SPREAD_BUFFER_PCT` is 0.10, so the cost hurdle is about 0.60% before the 2.5% target floor. A quote wider than `CRYPTO_MAX_SPREAD_PCT` (0.20) is skipped.
+
+The trail does not move until the peak is `CRYPTO_TRAIL_ARM_PCT` (1.25%) above the entry, which is past the round trip. After that it trails one initial risk behind the peak. It does not snap to breakeven, it never loosens, and it never crosses the bid. After any exit the symbol is on cooldown for `CRYPTO_COOLDOWN_MINUTES` (30). A stopped-out coin is not bought again on the next cycle.
+
+Sizing is crypto's own book, not the stock profile: 12% of equity per pair (`CRYPTO_MAX_POSITION_PCT`), 3 concurrent positions (`CRYPTO_MAX_OPEN_POSITIONS`), 40% gross (`CRYPTO_MAX_GROSS_EXPOSURE_PCT`), 1 new name per cycle (`CRYPTO_ENTRIES_PER_CYCLE`), and 12 new opens per ET day (`CRYPTO_MAX_TRADES_PER_DAY`). `0` or `none` on the trade cap still means unlimited. The daily loss halt is 3% (`CRYPTO_DAILY_LOSS_LIMIT_PCT`). Stocks keep their own slots, their own gross cap, and their own `MAX_TRADES_PER_DAY`.
 
 A crypto buy spends USD cash, not margin buying power. Before the order is sent, size is cut to cash still available after earlier buys in the same cycle, minus a small slippage buffer (`CRYPTO_CASH_BUFFER_PCT`, default 0.5%). If the remainder is under the minimum notional or quantity, the buy is skipped instead of being rejected by Alpaca. Quantities are fractional and floored to the asset's trade increment, so a value such as `2200.414820568` is submitted as that exact decimal rather than a binary float Alpaca will not accept. Orders below Alpaca's minimum qty or the $1 minimum notional (`CRYPTO_MIN_NOTIONAL`) are skipped.
 
-Every few minutes (`CRYPTO_ACCOUNT_LOG_MINUTES`, default 5), and when cash changes, the loop logs `crypto_account` with equity, cash, buying power, the account's day P&L, and unrealized P&L for the crypto book and the stock book. That line is the paper P&L record in the runtime logs. The crypto daily loss below is a separate counter.
+Every few minutes (`CRYPTO_ACCOUNT_LOG_MINUTES`, default 5), and when cash changes, the loop logs `crypto_account`. `crypto_day_pnl` is the halt figure: the worse of mark-to-market and the fee-inclusive equity change. The same line also carries `crypto_mark_pnl`, `crypto_equity_pnl`, `equity_anchor`, `account_equity_change`, and `stock_day_pnl`, plus unrealized P&L for each book. That is the paper P&L record in the runtime logs.
 
-The crypto daily loss is the crypto book's own P&L since midnight ET, including Saturday and Sunday. It is not Alpaca's equity-session day P&L. Hitting it flattens crypto only and pauses new crypto entries until the next ET date. A stock daily-loss halt still flattens stocks only. After a restart the ET-day baseline is reloaded from `crypto_state.json`.
+The halt uses that same number. It is the worse of (1) crypto mark-to-market since midnight ET, including the taker fee on each close, and (2) the change in account equity since the day's anchor, minus the stock book's own P&L. Fees and slippage that never showed up in position marks still stop the book. It is not Alpaca's equity-session day P&L. Hitting it flattens crypto only and pauses new crypto entries until the next ET date. A stock daily-loss halt still flattens stocks only. The anchor, the stock baseline, and cooldowns reload from `crypto_state.json` after a restart. A new ET day clears the anchor and the halt. Cooldowns keep their clock.
 
 ### Alpaca crypto constraints
 
@@ -176,12 +176,12 @@ Checked against the alpaca-py enums shipped with this app:
 
 - Crypto order types are market, limit, and stop_limit. There is no stop-market and no trailing-stop order.
 - Crypto order class is simple only. Bracket, OTO, and OCO are equity-only, so a crypto entry cannot carry an equity-style bracket stop.
-- Time in force is `gtc` or `ioc`. Market orders are sent IOC. The protective order is a GTC sell stop-limit, with the limit a little under the stop so it can fill.
-- The engine also checks the stop, the target, and a software trail every cycle. The trail ratchets one initial risk behind the peak and never loosens. Replacing the resting stop-limit cancels the old order first (it holds quantity). Between that cancel and the new ack, the software stop is the protection.
+- A resting limit at the target would lock quantity that the stop needs, and there is no OCO to cancel one when the other fills. Entries and exits stay IOC market orders so a stop or a target actually gets out. The GTC sell stop-limit is only the backstop for the gap between cycles. Its limit sits `CRYPTO_STOP_LIMIT_BAND_PCT` (0.5%) under the stop so a fast print can still fill. Maker fees are not worth a missed exit.
+- The engine also checks the stop, the target, and the software trail every cycle. Replacing the resting stop-limit cancels the old order first (it holds quantity). Between that cancel and the new ack, the software stop is the protection.
 - Closing a crypto position cancels open orders on that pair first, then closes. If Alpaca answers `held_for_orders` / insufficient qty, it cancels again and retries. The symbol in the URL is encoded (`BTC%2FUSD`); a raw slash is a different path and the close never arrives.
 - Crypto is long-only. A sell with no long is rejected in code before it is sent.
 - The pattern-day-trader rule is not applied to crypto.
-- An untradable symbol is skipped for the cycle. Alpaca's supported list can change; the default pairs above are the liquid ones paper accounts usually have.
+- An untradable symbol is skipped for the cycle. Alpaca's supported list can change; the default pairs above are the liquid majors. Add a thinner pair with `CRYPTO_WATCHLIST` if you want it.
 
 ## Guardrails
 
@@ -199,26 +199,32 @@ Other equity settings: `WATCHLIST`, `CYCLE_MINUTES`, `OPENING_RANGE_MINUTES`, `F
 `CLAUDE_MODEL`, `MAX_POSITION_PCT`, `MAX_OPEN_POSITIONS`, `MAX_GROSS_EXPOSURE_PCT`,
 `MAX_TRADES_PER_DAY`, `DAILY_LOSS_LIMIT_PCT`.
 
-Crypto settings, all optional: `CRYPTO_ENABLED`, `CRYPTO_CYCLE_MINUTES`, `CRYPTO_WATCHLIST`,
-`CRYPTO_MAX_POSITION_PCT`, `CRYPTO_MAX_OPEN_POSITIONS`, `CRYPTO_MAX_GROSS_EXPOSURE_PCT`,
-`CRYPTO_MAX_TRADES_PER_DAY` (`0` or `none` = unlimited; the `high` default),
-`CRYPTO_DAILY_LOSS_LIMIT_PCT`, `CRYPTO_ENTRIES_PER_CYCLE`,
+Crypto settings, all optional. Defaults are the fee-aware book, not the stock profile.
+`CRYPTO_ENABLED`, `CRYPTO_CYCLE_MINUTES` (1), `CRYPTO_BAR_MINUTES` (15), `CRYPTO_WATCHLIST`,
+`CRYPTO_MAX_POSITION_PCT` (12), `CRYPTO_MAX_OPEN_POSITIONS` (3), `CRYPTO_MAX_GROSS_EXPOSURE_PCT` (40),
+`CRYPTO_MAX_TRADES_PER_DAY` (12; `0` or `none` = unlimited),
+`CRYPTO_DAILY_LOSS_LIMIT_PCT` (3), `CRYPTO_ENTRIES_PER_CYCLE` (1),
+`CRYPTO_MIN_STOP_PCT` (1.5), `CRYPTO_MAX_STOP_PCT` (3), `CRYPTO_ATR_PERIOD` (14), `CRYPTO_ATR_MULT` (1.5),
+`CRYPTO_MIN_REWARD_RISK` (2), `CRYPTO_TARGET_R` (2.5), `CRYPTO_MIN_TARGET_PCT` (2.5),
+`CRYPTO_TAKER_FEE_PCT` (0.25), `CRYPTO_SPREAD_BUFFER_PCT` (0.10), `CRYPTO_MAX_SPREAD_PCT` (0.20),
+`CRYPTO_TRAIL_ARM_PCT` (1.25), `CRYPTO_COOLDOWN_MINUTES` (30), `CRYPTO_STOP_LIMIT_BAND_PCT` (0.5),
+`CRYPTO_MOMENTUM_BARS` (8), `CRYPTO_RANGE_BARS` (20), `CRYPTO_MIN_RVOL` (1),
+`CRYPTO_EMA_FAST` (9), `CRYPTO_EMA_SLOW` (20), `CRYPTO_EMA_SLOPE_BARS` (3),
 `CRYPTO_MIN_NOTIONAL`, `CRYPTO_CASH_BUFFER_PCT`, `CRYPTO_ACCOUNT_LOG_MINUTES`.
-An explicit `MAX_POSITION_PCT`, `MAX_OPEN_POSITIONS`, `MAX_GROSS_EXPOSURE_PCT`, or
-`DAILY_LOSS_LIMIT_PCT` applies to crypto too, unless the matching `CRYPTO_*` variable is set.
-`MAX_TRADES_PER_DAY` is the equity cap only.
+Stock `MAX_*` and `DAILY_LOSS_LIMIT_PCT` do not change these. `MAX_TRADES_PER_DAY` is the equity cap only.
 
 ## Railway
 
 No new required variable. Keys, `DASHBOARD_PASSWORD`, and `LIVE_TRADING` stay as they are.
-Leave `LIVE_TRADING` unset to stay on paper. Do not set `AGGRESSION` if you want the new
-aggressive defaults: unset means `high`. Crypto turns on with those defaults. Set
-`CRYPTO_ENABLED=false` to keep the previous stocks-only behavior without a code change.
+Leave `LIVE_TRADING` unset to stay on paper. Do not set `AGGRESSION` if you want the
+aggressive stock defaults: unset means `high`. Crypto turns on with its own fee-aware
+defaults, not that stock profile. Set `CRYPTO_ENABLED=false` to run stocks only.
 
 Optional crypto tuning, same place as the other variables: `CRYPTO_CYCLE_MINUTES`,
-`CRYPTO_WATCHLIST`, and the `CRYPTO_MAX_*` / `CRYPTO_DAILY_LOSS_LIMIT_PCT` caps. Unset
-means "match the aggression profile", except `CRYPTO_MAX_TRADES_PER_DAY`: unset on
-`high` is unlimited. `CRYPTO_WATCHLIST` symbols can be `BTC/USD` or `BTCUSD`.
+`CRYPTO_BAR_MINUTES`, `CRYPTO_WATCHLIST`, and the `CRYPTO_MAX_*` / `CRYPTO_DAILY_LOSS_LIMIT_PCT`
+caps. Unset means the fee-aware defaults in the crypto section, not the stock profile.
+`CRYPTO_WATCHLIST` symbols can be `BTC/USD` or `BTCUSD`. `CRYPTO_MAX_TRADES_PER_DAY=0`
+(or `none`) removes the daily open cap.
 
 If the service already has `WATCHLIST` or `CYCLE_MINUTES`, those override the new defaults.
 Delete `WATCHLIST` to scan the 20 names, and delete `CYCLE_MINUTES` (or set it to `1`) for
@@ -230,8 +236,9 @@ fallback entry all show in the agent feed.
 ## Costs
 
 The equity loop on a 1-minute cycle is about 390 model calls per regular session (6.5 hours).
-The crypto loop does not call the model: a 1-minute crypto cycle is about 1,440 local passes
-a day, including weekends, and 0 Anthropic calls. Weekends are 0 model calls. Check the
+The crypto loop does not call the model. It still wakes about once a minute to manage
+stops (about 1,440 local passes a day, including weekends) and scores 15-minute bars,
+and it makes 0 Anthropic calls. Weekends are 0 model calls. Check the
 Anthropic console after day one and set a monthly spend limit. To cut the equity calls:
 `AGGRESSION=low`, `CYCLE_MINUTES=5`, or `CLAUDE_MODEL=claude-haiku-5-5`. That does not slow
 crypto; set `CRYPTO_CYCLE_MINUTES` or `CRYPTO_ENABLED=false` for the crypto book.
