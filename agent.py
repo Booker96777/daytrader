@@ -181,6 +181,14 @@ class Trader:
             self._opened_this_cycle = True
         log("trade", symbol=symbol, qty=qty, side=side, price=price, stop=stop, target=target,
             intent=intent, reason=args.get("reason", ""), **result)
+        # Observability only. A ledger failure must not change the order that already went out.
+        try:
+            from setup_pnl import track_stock_order
+            track_stock_order(
+                intent, symbol, qty, side, price, stop, target, args.get("reason", ""),
+                held_pos if intent == "close" else None)
+        except Exception:
+            pass
         return {"submitted": True, "approx_price": price, "intent": intent, **result}
 
     def _quote_price(self, symbol, side):
@@ -467,24 +475,46 @@ class Trader:
         to_close = close - now
         if to_close <= timedelta(minutes=config.FLATTEN_MINUTES_BEFORE_CLOSE):
             self._flatten_equities("end of day")
+            self._setup_summary()
             return 60
         self.cycle(clock)
+        self._setup_summary()
         return config.CYCLE_MINUTES * 60
+
+    def _setup_summary(self):
+        try:
+            from setup_pnl import log_summary_if_due
+            log_summary_if_due()
+        except Exception:
+            return
+
+    def _track_flatten(self, positions, why):
+        try:
+            from setup_pnl import track_flatten
+            track_flatten(positions, why)
+        except Exception:
+            return
 
     def _flatten_equities(self, why):
         """Close US equities only. Crypto trades through the stock close and a stock halt.
 
         Test doubles that only implement close_all still flatten the whole book.
         """
+        try:
+            before = [p for p in (self.broker.positions() or []) if not config.is_crypto_position(p)]
+        except Exception:
+            before = []
         closer = getattr(self.broker, "close_equities", None)
         if closer is not None:
             closed = closer() or []
             if closed:
                 log("flatten", why=why, symbols=list(closed))
+            self._track_flatten(before, why)
             return
         if self.broker.positions():
             self.broker.close_all()
             log("flatten", why=why)
+            self._track_flatten(before, why)
 
     def run(self):
         log("start", mode="LIVE" if config.LIVE else "PAPER", model=config.MODEL,

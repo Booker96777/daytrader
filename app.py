@@ -16,6 +16,7 @@ from functools import wraps
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 import config
+import setup_pnl
 import stats
 from agent import Trader, log
 from broker import Broker
@@ -36,6 +37,7 @@ FEED_TYPES = (
     "crypto_trail", "crypto_halt", "crypto_flatten", "crypto_fallback",
     "crypto_error", "crypto_declined", "crypto_start", "crypto_paused",
     "crypto_resume", "crypto_disabled",
+    "setup_pnl", "setup_pnl_summary",
 )
 
 
@@ -129,10 +131,19 @@ def _record_crypto_closes(trader, positions):
     for pos in positions:
         if not is_crypto_position(pos):
             continue
+        sym = normalize_crypto_symbol(pos.get("symbol"))
+        plan = dict((trader.risk.plans or {}).get(sym) or {})
         entry = float(pos.get("avg_entry") or 0)
         price = float(pos.get("price") or entry)
         qty = abs(float(pos.get("qty") or 0))
         trader.risk.record_close(pos.get("symbol"), (price - entry) * qty)
+        try:
+            setup_pnl.note_close(
+                symbol=sym, asset_class="crypto", qty=qty, exit_price=price,
+                reason="manual", entry=entry, stop=plan.get("initial_stop") or plan.get("stop"),
+                setup=plan.get("setup"), side="long")
+        except Exception:
+            pass
     trader.risk.clear_plans()
     trader.risk.save()
 
@@ -174,6 +185,7 @@ def state():
     out["exposure"] = exposure
     crypto_status_public = {k: v for k, v in crypto_status.items() if k != "trader"}
     out["crypto_engine"] = crypto_status_public
+    out["setup_pnl"] = setup_pnl.public_summary()
     out["events"] = [e for e in read_log() if e.get("type") in FEED_TYPES][-60:]
     return jsonify(out)
 
@@ -190,6 +202,10 @@ def flatten():
         before = []
     broker.close_all()
     _record_crypto_closes(trader, before)
+    try:
+        setup_pnl.track_flatten(before, "manual")
+    except Exception:
+        pass
     log("flatten", why="manual kill switch")
     return jsonify({"ok": True})
 

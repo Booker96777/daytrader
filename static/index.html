@@ -58,6 +58,7 @@
   .tag.summary { color: var(--blue); }
   .tag.flatten, .tag.declined, .tag.crypto_flatten, .tag.crypto_stop, .tag.crypto_target, .tag.crypto_trail, .tag.crypto_paused, .tag.crypto_declined { color: var(--amber); }
   .tag.thought, .tag.start, .tag.crypto_start, .tag.crypto_resume { color: var(--dim); }
+  .tag.setup_pnl, .tag.setup_pnl_summary { color: var(--blue); }
   .book { font: 600 10px var(--mono); color: var(--amber); letter-spacing: .06em; }
   .limits { color: var(--dim); font-size: 12px; margin-top: 12px; }
   #err { display: none; margin: 12px 16px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 8px; color: var(--red); font-size: 13px; }
@@ -134,6 +135,12 @@
   </section>
 
   <section class="panel wide">
+    <h2>PER-SETUP P&amp;L <span class="c-dim">stocks and crypto</span></h2>
+    <div class="grid" id="setupOverall"></div>
+    <div id="setupPnl" class="empty">No setup-tagged closes yet</div>
+  </section>
+
+  <section class="panel wide">
     <h2>AGENT FEED</h2>
     <div id="feed" class="empty">Waiting for the agent…</div>
   </section>
@@ -172,6 +179,40 @@ function statGrid(s) {
     ["Profit factor", pf, ""], ["Avg hold", s.count ? Math.round(s.avg_hold_min) + " min" : "—", ""],
   ];
   return items.map(([k, v, c]) => `<div><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join("");
+}
+
+function pfText(v, count) {
+  if (v == null) return count ? "∞" : "—";
+  return Number(v).toFixed(2);
+}
+function renderSetupPnl(block) {
+  const box = $("setupPnl"), overall = $("setupOverall");
+  const rows = (block && block.by_setup) || [];
+  const stats = (block && block.overall) || {};
+  if (!rows.length) {
+    box.className = "empty";
+    box.textContent = "No setup-tagged closes yet";
+    overall.innerHTML = "";
+    return;
+  }
+  const items = [
+    ["Trades", stats.trades || 0, ""],
+    ["Win rate", stats.trades ? Number(stats.win_rate || 0).toFixed(0) + "%" : "—", ""],
+    ["Net P&L", usd(stats.net_pnl || 0, true), cls(stats.net_pnl || 0)],
+    ["Expectancy", stats.trades ? usd(stats.expectancy || 0, true) : "—", cls(stats.expectancy || 0)],
+    ["Profit factor", pfText(stats.profit_factor, stats.trades), ""],
+    ["Avg R", stats.trades ? Number(stats.avg_r || 0).toFixed(2) : "—", ""],
+    ["Max DD", usd(-(stats.max_drawdown || 0)), cls(-(stats.max_drawdown || 0))],
+  ];
+  overall.innerHTML = items.map(([k, v, c]) => `<div><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join("");
+  const head = `<table><tr><th>Setup</th><th>Class</th><th>Trades</th><th>Win%</th><th>Avg win</th><th>Avg loss</th><th>Avg R</th><th>PF</th><th>Expectancy</th><th>Net P&amp;L</th><th>Max DD</th></tr>`;
+  box.className = "scroll";
+  box.innerHTML = head + rows.map(r => `<tr><td>${esc(r.setup)}</td><td>${esc(r.asset_class)}</td><td>${r.trades}</td><td>${Number(r.win_rate || 0).toFixed(0)}%</td>
+    <td class="up">${r.wins ? usd(r.avg_win, true) : "—"}</td><td class="down">${r.losses ? usd(r.avg_loss, true) : "—"}</td>
+    <td>${Number(r.avg_r || 0).toFixed(2)}</td><td>${pfText(r.profit_factor, r.trades)}</td>
+    <td class="${cls(r.expectancy)}">${usd(r.expectancy || 0, true)}</td>
+    <td class="${cls(r.net_pnl)}">${usd(r.net_pnl || 0, true)}</td>
+    <td class="down">${usd(-(r.max_drawdown || 0))}</td></tr>`).join("") + `</table>`;
 }
 
 function drawCurve() {
@@ -227,6 +268,11 @@ function bodyFor(e) {
   if (e.type === "crypto_trail") return `${e.symbol} trail stop ${priceText(e.stop)}`;
   if (e.type === "crypto_start") return `Crypto engine started, ${e.cycle_minutes} min cycle`;
   if (e.type === "crypto_flatten") return `Closed crypto (${e.count == null ? "" : e.count + " positions"}). ${e.why || ""}`.trim();
+  if (e.type === "setup_pnl") {
+    const r = e.r == null ? "" : ` ${Number(e.r).toFixed(2)}R`;
+    return `${e.asset_class || ""} ${e.setup || ""} ${e.side || ""} ${e.symbol || ""} ${e.reason || ""} ${usd(e.pnl || 0, true)}${r}`;
+  }
+  if (e.type === "setup_pnl_summary") return `${e.trades} trades · win ${Number(e.win_rate || 0).toFixed(0)}% · net ${usd(e.net_pnl || 0, true)} · ${e.setups} setups`;
   return e.text || e.why || e.error || "";
 }
 
@@ -303,6 +349,8 @@ async function refresh() {
   $("cryptoPositions").innerHTML = cpos.length ? `<table><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>Now</th><th>Stop</th><th>Target</th><th>Value</th><th>P&amp;L</th></tr>` +
     cpos.map(p => `<tr><td>${p.symbol}</td><td>${qtyText(p.qty)}</td><td>${priceText(p.avg_entry)}</td><td>${priceText(p.price)}</td><td>${priceText(p.stop)}</td><td>${priceText(p.target)}</td><td>${usd(Math.abs(p.market_value || 0))}</td>
       <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl || 0, true)} (${Number(p.unrealized_pnl_pct || 0).toFixed(1)}%)</td></tr>`).join("") + `</table>` : "No crypto open";
+
+  renderSetupPnl(s.setup_pnl);
 
   const tr = (s.stats && s.stats.trades) || [];
   $("trades").className = tr.length ? "scroll" : "empty";

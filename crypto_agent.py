@@ -182,6 +182,11 @@ class CryptoTrader:
         self._account_log_at = now
         self._account_log_cash = snap["cash"]
         log("crypto_account", **snap)
+        try:
+            from setup_pnl import log_summary_if_due
+            log_summary_if_due(now)
+        except Exception:
+            pass
 
     def _remember(self, now, signals, opened, exits, note):
         self.last = {
@@ -191,6 +196,38 @@ class CryptoTrader:
             "exits": exits,
             "note": note,
         }
+
+    def _track_crypto_open(self, symbol, sig, qty, price):
+        """Remember the setup. Failure here does not change the fill."""
+        try:
+            from setup_pnl import note_open
+            note_open(
+                symbol=symbol, asset_class="crypto", side="long", qty=qty, entry=price,
+                stop=sig.get("stop"), target=sig.get("target"), setup=sig.get("setup"),
+                reason=sig.get("why") or "", quality=sig.get("quality"))
+        except Exception:
+            return
+
+    def _track_crypto_close(self, symbol, plan, entry, exit_px, qty, reason):
+        """A moved stop is a trail. The broker order itself is unchanged."""
+        try:
+            from setup_pnl import note_close
+            plan = plan or {}
+            ledger_reason = reason
+            try:
+                initial = float(plan.get("initial_stop") or plan.get("stop") or 0)
+                current = float(plan.get("stop") or 0)
+            except (TypeError, ValueError):
+                initial, current = 0.0, 0.0
+            if reason == "stop" and current > initial + 1e-9:
+                ledger_reason = "trail"
+            note_close(
+                symbol=symbol, asset_class="crypto", qty=qty, exit_price=exit_px,
+                reason=ledger_reason, entry=entry,
+                stop=plan.get("initial_stop") or plan.get("stop"),
+                setup=plan.get("setup"), side="long")
+        except Exception:
+            return
 
     def _net_pnl(self, entry, exit_px, qty):
         """Price P&L minus the taker fee on the entry and the exit.
@@ -244,6 +281,7 @@ class CryptoTrader:
             kind = "crypto_target" if reason == "target" else "crypto_stop"
             log(kind, symbol=sym, qty=qty, price=exit_px, stop=plan.get("initial_stop"),
                 target=plan.get("target"), pnl=round(realized, 2))
+            self._track_crypto_close(sym, plan, entry, exit_px, qty, reason)
             exits += 1
         return exits
 
@@ -382,6 +420,7 @@ class CryptoTrader:
                 stop=sig["stop"], target=sig["target"],
                 stop_pct=round(stop_pct, 3), target_pct=round(target_pct, 3),
                 setup=sig["setup"], quality=sig["quality"], reason=sig["why"])
+            self._track_crypto_open(sym, sig, filled, price)
             notional = filled * price
             reserved = max(0.0, reserved - requested + notional)
             book.append({
@@ -448,7 +487,9 @@ class CryptoTrader:
             entry = float(pos.get("avg_entry") or 0)
             price = float(pos.get("price") or entry)
             qty = abs(float(pos.get("qty") or 0))
+            plan = dict(self.risk.plans.get(sym) or {})
             self.risk.record_close(sym, self._net_pnl(entry, price, qty), now=now)
+            self._track_crypto_close(sym, plan, entry, price, qty, why)
         self.risk.clear_plans()
         log("crypto_flatten", why=why, count=len(positions))
         self.risk.save()
