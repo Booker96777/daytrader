@@ -138,9 +138,10 @@ overrides the profile.
 | Near-miss signals | off | on, half size | on, half size |
 | 10:30 fallback | off | one reduced entry if still flat | same, and re-enter whenever flat again |
 | Crypto entries / cycle | 1 | 1 | 2 |
+| Crypto opens / day | 20 | 25 | unlimited |
 | Crypto rolling range | 60 bars | 45 bars | 30 bars |
 
-Crypto uses the same percentages and the same daily trade and loss numbers. Its position slots are its own, so a full stock book does not block a crypto entry. See below.
+Crypto uses the same percentages and the same daily loss number. Its daily open cap is separate from `MAX_TRADES_PER_DAY`: unlimited on `high` (set `CRYPTO_MAX_TRADES_PER_DAY` to add one; `0` or `none` keeps it unlimited). Its position slots are its own, so a full stock book does not block a crypto entry. See below.
 
 ## Crypto, 24/7
 
@@ -161,7 +162,11 @@ Long only. Setups, scored on 1-minute crypto bars and the latest crypto quote. V
 - **Mean reversion** when price is stretched below VWAP and stalls. Target VWAP, via the same 1.5R target math.
 - No shorts, no opening-range clock, and no 10:30 fallback clock. The flat-book entry is the fallback, and it runs at 3am the same way it runs at noon.
 
-Sizing matches stocks: 25% of equity per pair on `high`, up to 8 concurrent crypto positions, 150% gross for the crypto book, 30 new opens per ET day, done for the day at -5%. Those are dedicated caps. Stocks keep their own 8 slots and their own gross cap, so the two books together can reach twice the profile gross cap. Buying power is shared, and a cash account will run out of it before that. Quantities are fractional. Orders below Alpaca's minimum qty or the $1 minimum notional (`CRYPTO_MIN_NOTIONAL`) are skipped.
+Sizing matches stocks: 25% of equity per pair on `high`, up to 8 concurrent crypto positions, 150% gross for the crypto book, done for the day at -5%. On `high` there is no daily open cap, so the book can keep trading overnight; `low` and `normal` still stop at 20 and 25 new opens per ET day, and `CRYPTO_MAX_TRADES_PER_DAY` overrides that (`0` or `none` means unlimited). Those are dedicated caps. Stocks keep their own 8 slots, their own gross cap, and their own `MAX_TRADES_PER_DAY`. The two books together can reach twice the profile gross cap.
+
+A crypto buy spends USD cash, not margin buying power. Before the order is sent, size is cut to cash still available after earlier buys in the same cycle, minus a small slippage buffer (`CRYPTO_CASH_BUFFER_PCT`, default 0.5%). If the remainder is under the minimum notional or quantity, the buy is skipped instead of being rejected by Alpaca. Quantities are fractional and floored to the asset's trade increment, so a value such as `2200.414820568` is submitted as that exact decimal rather than a binary float Alpaca will not accept. Orders below Alpaca's minimum qty or the $1 minimum notional (`CRYPTO_MIN_NOTIONAL`) are skipped.
+
+Every few minutes (`CRYPTO_ACCOUNT_LOG_MINUTES`, default 5), and when cash changes, the loop logs `crypto_account` with equity, cash, buying power, the account's day P&L, and unrealized P&L for the crypto book and the stock book. That line is the paper P&L record in the runtime logs. The crypto daily loss below is a separate counter.
 
 The crypto daily loss is the crypto book's own P&L since midnight ET, including Saturday and Sunday. It is not Alpaca's equity-session day P&L. Hitting it flattens crypto only and pauses new crypto entries until the next ET date. A stock daily-loss halt still flattens stocks only. After a restart the ET-day baseline is reloaded from `crypto_state.json`.
 
@@ -196,9 +201,12 @@ Other equity settings: `WATCHLIST`, `CYCLE_MINUTES`, `OPENING_RANGE_MINUTES`, `F
 
 Crypto settings, all optional: `CRYPTO_ENABLED`, `CRYPTO_CYCLE_MINUTES`, `CRYPTO_WATCHLIST`,
 `CRYPTO_MAX_POSITION_PCT`, `CRYPTO_MAX_OPEN_POSITIONS`, `CRYPTO_MAX_GROSS_EXPOSURE_PCT`,
-`CRYPTO_MAX_TRADES_PER_DAY`, `CRYPTO_DAILY_LOSS_LIMIT_PCT`, `CRYPTO_ENTRIES_PER_CYCLE`,
-`CRYPTO_MIN_NOTIONAL`. An explicit `MAX_POSITION_PCT` (and the other `MAX_*` / `DAILY_LOSS_LIMIT_PCT`
-values) applies to crypto too, unless the matching `CRYPTO_*` variable is set.
+`CRYPTO_MAX_TRADES_PER_DAY` (`0` or `none` = unlimited; the `high` default),
+`CRYPTO_DAILY_LOSS_LIMIT_PCT`, `CRYPTO_ENTRIES_PER_CYCLE`,
+`CRYPTO_MIN_NOTIONAL`, `CRYPTO_CASH_BUFFER_PCT`, `CRYPTO_ACCOUNT_LOG_MINUTES`.
+An explicit `MAX_POSITION_PCT`, `MAX_OPEN_POSITIONS`, `MAX_GROSS_EXPOSURE_PCT`, or
+`DAILY_LOSS_LIMIT_PCT` applies to crypto too, unless the matching `CRYPTO_*` variable is set.
+`MAX_TRADES_PER_DAY` is the equity cap only.
 
 ## Railway
 
@@ -209,7 +217,8 @@ aggressive defaults: unset means `high`. Crypto turns on with those defaults. Se
 
 Optional crypto tuning, same place as the other variables: `CRYPTO_CYCLE_MINUTES`,
 `CRYPTO_WATCHLIST`, and the `CRYPTO_MAX_*` / `CRYPTO_DAILY_LOSS_LIMIT_PCT` caps. Unset
-means "match the aggression profile". `CRYPTO_WATCHLIST` symbols can be `BTC/USD` or `BTCUSD`.
+means "match the aggression profile", except `CRYPTO_MAX_TRADES_PER_DAY`: unset on
+`high` is unlimited. `CRYPTO_WATCHLIST` symbols can be `BTC/USD` or `BTCUSD`.
 
 If the service already has `WATCHLIST` or `CYCLE_MINUTES`, those override the new defaults.
 Delete `WATCHLIST` to scan the 20 names, and delete `CYCLE_MINUTES` (or set it to `1`) for

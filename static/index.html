@@ -278,14 +278,14 @@ async function refresh() {
   const cryptoItems = [
     ["Status", cryptoLabel.replace("CRYPTO ", ""), ""],
     ["Cycle", cr.cycle_minutes ? cr.cycle_minutes + " min" : "—", ""],
-    ["Opens today", `${cr.trades_today || 0}/${cl.max_trades || "—"}`, ""],
+    ["Opens today", cl.max_trades > 0 ? `${cr.trades_today || 0}/${cl.max_trades}` : `${cr.trades_today || 0} unlimited`, ""],
     ["Day P&L", usd(cr.day_pnl || 0, true), cls(cr.day_pnl || 0)],
     ["Exposure", usd(cr.exposure || 0), ""],
     ["Open", String(cr.open_positions || 0), ""],
   ];
   $("cryptoStats").innerHTML = cryptoItems.map(([k, v, c]) => `<div><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join("");
   $("cryptoLimits").textContent = cr.enabled
-    ? `Crypto is long-only and runs 24/7, including nights and weekends. ${cl.max_position_pct}% per pair · ${cl.max_positions} positions · ${cl.gross_pct}% gross · ${cl.entries_per_cycle} new names/cycle · halt -${cl.daily_loss_pct}% of equity on the ET day · min ${usd(cl.min_notional || 1)} · ${cr.halted_reason || cr.last && cr.last.note || ""}${cryptoNames ? " · " + cryptoNames : ""}`
+    ? `Crypto is long-only and runs 24/7, including nights and weekends. ${cl.max_position_pct}% per pair · ${cl.max_positions} positions · ${cl.gross_pct}% gross · ${cl.max_trades > 0 ? cl.max_trades + " opens/ET day" : "no daily open cap"} · ${cl.entries_per_cycle} new names/cycle · halt -${cl.daily_loss_pct}% of equity on the ET day · min ${usd(cl.min_notional || 1)} · ${cr.halted_reason || cr.last && cr.last.note || ""}${cryptoNames ? " · " + cryptoNames : ""}`
     : "Crypto engine is off (CRYPTO_ENABLED=false).";
 
   const pos = s.positions || [];

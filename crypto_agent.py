@@ -11,14 +11,14 @@ The engine does not call the model. Signals are scored locally, which keeps
 Anthropic traffic on the equity loop only.
 """
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import config
 import crypto_market
 from clocks import as_datetime
 from config import is_crypto_position, normalize_crypto_symbol
-from crypto_risk import CryptoRisk, crypto_qty_for
+from crypto_risk import CryptoRisk, cash_known, crypto_qty_for, quantize_qty, spendable_usd
 
 _ET = ZoneInfo("America/New_York")
 _MISSED = {"canceled", "cancelled", "expired", "rejected", "suspended"}
@@ -51,6 +51,13 @@ def order_filled(result):
     return True
 
 
+def insufficient_usd(exc):
+    """True when Alpaca rejected the order for USD cash, not for a bad quantity."""
+    text = str(exc).lower()
+    return ("insufficient balance" in text or "insufficient buying power" in text
+            or "insufficient usd" in text)
+
+
 class CryptoTrader:
     def __init__(self, broker, risk=None):
         self.broker = broker
@@ -60,6 +67,8 @@ class CryptoTrader:
         self.last = {"at": None, "signals": 0, "opened": 0, "exits": 0, "note": "not started"}
         self.day_pnl = 0.0
         self.day_pnl_pct = 0.0
+        self._account_log_at = None
+        self._account_log_cash = None
 
     # ---- one cycle ------------------------------------------------------
     def step(self, now=None):
@@ -77,13 +86,17 @@ class CryptoTrader:
         from agent import log
 
         now = as_datetime(now or datetime.now(timezone.utc))
-        positions = _crypto_positions(self.broker.positions())
+        all_positions = self.broker.positions() or []
+        positions = _crypto_positions(all_positions)
+        # Date is the ET calendar day. UTC midnight is still the previous
+        # evening in New York, and the open counter must not reset then.
         self.risk.new_day(now.astimezone(_ET).date(), positions)
         self.paused = bool(self.paused or self.risk.paused)
-        account = self.broker.account()
+        account = self.broker.account() or {}
         equity = float(account.get("equity") or 0)
         halted, pnl, pct = self.risk.check_daily_loss(positions, equity)
         self.day_pnl, self.day_pnl_pct = pnl, pct
+        self._log_account(now, account, all_positions)
         if halted:
             log("crypto_halt", why=halted, day_pnl=round(pnl, 2))
             if positions:
@@ -112,6 +125,49 @@ class CryptoTrader:
         self._sync_protection(positions, quotes)
         self._remember(now, len(crypto_market.rank_signals(rows)), opened, exits, note)
         self.risk.save()
+
+    def _log_account(self, now, account, positions):
+        """Equity, cash, and P&L. Every few minutes, and when cash moves.
+
+        Mark-to-market ticks every cycle. Logging those would bury the file.
+        Cash changes when a fill lands, which is the line worth seeing sooner.
+        """
+        from agent import log
+
+        def money(value):
+            return round(float(value or 0), 2)
+
+        crypto_positions = _crypto_positions(positions)
+        equity_positions = [p for p in positions or [] if not is_crypto_position(p)]
+        snap = {
+            "equity": money(account.get("equity")),
+            "cash": money(account.get("cash")),
+            "buying_power": money(account.get("buying_power")),
+            "day_pnl": money(account.get("day_pnl")),
+            "day_pnl_pct": round(float(account.get("day_pnl_pct") or 0), 4),
+            "crypto_day_pnl": money(self.risk.day_pnl(crypto_positions)),
+            "crypto_unrealized": money(sum(float(p.get("unrealized_pnl") or 0) for p in crypto_positions)),
+            "equity_unrealized": money(sum(float(p.get("unrealized_pnl") or 0) for p in equity_positions)),
+        }
+        raw_cash = account.get("non_marginable_buying_power")
+        if raw_cash is not None and raw_cash != "":
+            snap["non_marginable_buying_power"] = money(raw_cash)
+        try:
+            interval = int(config.CRYPTO_ACCOUNT_LOG_MINUTES)
+        except (TypeError, ValueError):
+            interval = 5
+        if interval < 0:
+            interval = 0
+        last = self._account_log_at
+        elapsed = None if last is None else (now - last).total_seconds()
+        due = last is None or interval <= 0 or elapsed >= interval * 60
+        cash_moved = (self._account_log_cash is None
+                      or abs(snap["cash"] - self._account_log_cash) >= 0.01)
+        if not due and not (cash_moved and elapsed is not None and elapsed >= 60):
+            return
+        self._account_log_at = now
+        self._account_log_cash = snap["cash"]
+        log("crypto_account", **snap)
 
     def _remember(self, now, signals, opened, exits, note):
         self.last = {
@@ -196,8 +252,12 @@ class CryptoTrader:
         blocked = []
         # The broker may not show a fill until the next poll. Track it locally so
         # this cycle can't open the same name twice or blow through the gross cap.
+        # `reserved` is USD already committed to buys submitted earlier in this
+        # cycle, including ones Alpaca has not reflected in cash yet.
         book = list(positions)
         account = dict(account)
+        reserved = 0.0
+        min_notional = float(config.CRYPTO_MIN_NOTIONAL or 0)
         for sig in signals:
             if opened >= cap:
                 break
@@ -211,34 +271,61 @@ class CryptoTrader:
             # Near-misses are half size. A flat book still takes them on profiles
             # that allow near signals, so the engine does not sit out.
             day_pnl = self.risk.day_pnl(book)
-            qty = crypto_qty_for(sig["entry"], sig["stop"], account, factor, rules, day_pnl=day_pnl)
+            budget = spendable_usd(account, reserved)
+            qty = crypto_qty_for(
+                sig["entry"], sig["stop"], account, factor, rules,
+                day_pnl=day_pnl, reserved_usd=reserved)
             if qty <= 0:
+                floor = max(min_notional, float(rules.get("min_notional") or 0))
+                if budget + 1e-9 < floor:
+                    if cash_known(account):
+                        why = f"Not enough USD cash (${budget:,.2f} available)."
+                    else:
+                        why = "Not enough buying power."
+                    blocked.append(f"{sym}: {why}")
+                    log("crypto_blocked", symbol=sym, qty=0, side="buy", why=why)
+                    break
                 blocked.append(f"{sym} size rounded to zero")
                 continue
             reason = self.risk.check_order(
                 sym, qty, "buy", sig["entry"], account, book,
-                stop=sig["stop"], rules=rules, day_pnl=day_pnl)
+                stop=sig["stop"], rules=rules, day_pnl=day_pnl, reserved_usd=reserved)
             if reason:
                 blocked.append(f"{sym}: {reason}")
                 log("crypto_blocked", symbol=sym, qty=qty, side="buy", why=reason)
+                if cash_known(account) and reason.startswith("Not enough USD cash"):
+                    break
                 continue
             if self.paused or self.risk.halted_reason:
                 break
+            price = float(sig["entry"])
+            requested = qty * price
+            reserved += requested
             try:
                 result = self.broker.crypto_market_order(sym, qty, "buy")
             except Exception as exc:
+                reserved = max(0.0, reserved - requested)
+                if insufficient_usd(exc):
+                    detail = " ".join(str(exc).split())
+                    if len(detail) > 180:
+                        detail = detail[:177] + "..."
+                    why = f"insufficient USD cash: {detail}"
+                    blocked.append(f"{sym}: {why}")
+                    log("crypto_blocked", symbol=sym, qty=qty, side="buy", why=why)
+                    break
                 log("crypto_error", error=f"{sym} buy {qty}: {exc}")
                 blocked.append(f"{sym} order failed")
                 continue
             if not order_filled(result):
+                reserved = max(0.0, reserved - requested)
                 blocked.append(f"{sym} not filled")
                 continue
             filled = float(result.get("filled_qty") or 0) or qty
             plan = {
-                "entry": float(sig["entry"]), "stop": float(sig["stop"]),
+                "entry": price, "stop": float(sig["stop"]),
                 "initial_stop": float(sig["stop"]),
-                "initial_risk": max(float(sig["entry"]) - float(sig["stop"]), 0),
-                "target": float(sig["target"]), "peak": float(sig["entry"]),
+                "initial_risk": max(price - float(sig["stop"]), 0),
+                "target": float(sig["target"]), "peak": price,
                 "qty": filled, "resting_stop": None,
                 "setup": sig["setup"], "quality": sig["quality"],
             }
@@ -246,15 +333,15 @@ class CryptoTrader:
             held.add(sym)
             opened += 1
             kind = "crypto_fallback" if was_flat else "crypto_trade"
-            log(kind, symbol=sym, qty=filled, side="buy", price=sig["entry"],
+            log(kind, symbol=sym, qty=filled, side="buy", price=price,
                 stop=sig["stop"], target=sig["target"], setup=sig["setup"],
                 quality=sig["quality"], reason=sig["why"])
             was_flat = False
-            notional = filled * float(sig["entry"])
-            account["buying_power"] = float(account.get("buying_power") or 0) - notional
+            notional = filled * price
+            reserved = max(0.0, reserved - requested + notional)
             book.append({
                 "symbol": sym, "qty": filled, "side": "long", "asset_class": "crypto",
-                "market_value": notional, "price": sig["entry"], "avg_entry": sig["entry"],
+                "market_value": notional, "price": price, "avg_entry": price,
                 "unrealized_pnl": 0,
             })
         if opened:
@@ -283,9 +370,10 @@ class CryptoTrader:
             if not plan:
                 continue
             qty = abs(float(pos.get("qty") or plan.get("qty") or 0))
+            rules = self._rules(sym)
+            qty = quantize_qty(qty, rules.get("min_trade_increment"))
             if qty <= 0:
                 continue
-            rules = self._rules(sym)
             stop, limit = crypto_market.stop_limit_prices(plan["stop"], rules.get("price_increment"))
             plan["stop"] = stop
             resting = plan.get("resting_stop")

@@ -1,8 +1,10 @@
 """24/7 crypto book: symbols, fractional size, long-only risk, stops, and the loop."""
+import json
 import os
 import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -11,7 +13,7 @@ from alpaca.trading.enums import OrderClass, OrderSide, OrderType, TimeInForce
 
 import app as dashboard
 from broker import (
-    Broker, build_crypto_order, build_crypto_stop_limit, qty_is_locked,
+    Broker, build_crypto_order, build_crypto_stop_limit, exact_qty_fields, qty_is_locked,
 )
 from clocks import as_time, clock_reached
 from config import (
@@ -23,7 +25,10 @@ from crypto_market import (
     rank_signals, ratchet_stop, round_price, session_bars, signals_for, stop_limit_prices,
     summarize,
 )
-from crypto_risk import CryptoRisk, crypto_qty_for, quantize_qty
+from crypto_risk import (
+    CryptoRisk, crypto_qty_for, format_qty, is_increment_multiple, quantize_qty,
+    spendable_usd,
+)
 from agent import Trader
 
 ET = ZoneInfo("America/New_York")
@@ -108,6 +113,13 @@ def breakout_series(factory, volume=0.4):
 
 def at(day, hour, minute):
     return datetime(2026, 12, day, hour, minute, tzinfo=ET)
+
+
+def _float_increment_rejects(qty, increment):
+    """The old risk check. Kept so the AVAX/UNI/DOT cases stay known failures of it."""
+    qty = float(qty)
+    increment = float(increment)
+    return abs((qty / increment) - round(qty / increment)) > 1e-4
 
 
 def crypto_pos(symbol, qty, price, unrealized=0.0, asset_class="crypto"):
@@ -207,7 +219,7 @@ class SymbolTests(unittest.TestCase):
         self.assertEqual(high["crypto_max_position_pct"], 25)
         self.assertEqual(high["crypto_max_open_positions"], 8)
         self.assertEqual(high["crypto_max_gross_exposure_pct"], 150)
-        self.assertEqual(high["crypto_max_trades_per_day"], 30)
+        self.assertEqual(high["crypto_max_trades_per_day"], 0)
         self.assertEqual(high["crypto_daily_loss_limit_pct"], 5)
         self.assertEqual(high["crypto_entries_per_cycle"], 2)
         self.assertEqual(high["crypto_watchlist"], PAIRS)
@@ -217,7 +229,20 @@ class SymbolTests(unittest.TestCase):
         self.assertEqual(low["crypto_max_position_pct"], 10)
         self.assertEqual(low["crypto_max_open_positions"], 4)
         self.assertEqual(low["crypto_entries_per_cycle"], 1)
+        self.assertEqual(low["crypto_max_trades_per_day"], 20)
         self.assertEqual(low["crypto_watchlist"], PAIRS)
+        self.assertEqual(resolve_settings({"AGGRESSION": "normal"})["crypto_max_trades_per_day"], 25)
+        self.assertEqual(resolve_settings({"CRYPTO_MAX_TRADES_PER_DAY": "15"})["crypto_max_trades_per_day"], 15)
+        self.assertEqual(resolve_settings({"CRYPTO_MAX_TRADES_PER_DAY": "0"})["crypto_max_trades_per_day"], 0)
+        self.assertEqual(resolve_settings({"CRYPTO_MAX_TRADES_PER_DAY": "none"})["crypto_max_trades_per_day"], 0)
+        self.assertEqual(resolve_settings({"CRYPTO_MAX_TRADES_PER_DAY": "unlimited"})["crypto_max_trades_per_day"], 0)
+        # The equity open cap does not flow into the crypto book.
+        capped = resolve_settings({"MAX_TRADES_PER_DAY": "5"})
+        self.assertEqual(capped["max_trades_per_day"], 5)
+        self.assertEqual(capped["crypto_max_trades_per_day"], 0)
+        low_capped = resolve_settings({"AGGRESSION": "low", "MAX_TRADES_PER_DAY": "5"})
+        self.assertEqual(low_capped["max_trades_per_day"], 5)
+        self.assertEqual(low_capped["crypto_max_trades_per_day"], 20)
 
         tuned = resolve_settings({
             "CYCLE_MINUTES": "9", "CRYPTO_CYCLE_MINUTES": "3",
@@ -261,6 +286,27 @@ class SizingTests(unittest.TestCase):
         no_room = crypto_qty_for(100, 99, account(), 1, RULES, day_pnl=-5000)
         self.assertEqual(no_room, 0.0)
 
+    def test_cash_caps_the_qty_and_buying_power_alone_does_not_add_a_buffer(self):
+        # Overnight reject: 25% of equity was $12,528.01 and only $10,967.11 was free.
+        equity = 12528.01 / 0.25
+        cash = 10967.11
+        acct = account(equity=equity, cash=cash, buying_power=200_000,
+                       non_marginable_buying_power=cash)
+        with patch("config.CRYPTO_CASH_BUFFER_PCT", 0.5), patch("config.CRYPTO_MAX_POSITION_PCT", 25):
+            budget = spendable_usd(acct)
+            qty = crypto_qty_for(10, 9.9, acct, 1, RULES)
+            reserved = spendable_usd(acct, reserved=10_000)
+        self.assertAlmostEqual(budget, cash * 0.995)
+        self.assertAlmostEqual(reserved, (cash - 10_000) * 0.995)
+        self.assertLess(qty * 10, cash)
+        self.assertLess(qty * 10, 12528.01)
+        self.assertGreater(qty * 10, 10_000)
+        self.assertTrue(is_increment_multiple(qty, RULES["min_trade_increment"]))
+        # No cash figure: the whole buying-power number is usable, with no buffer.
+        self.assertEqual(spendable_usd(account(buying_power=1000)), 1000)
+        dust = crypto_qty_for(100, 99, account(equity=100_000, cash=0.4, buying_power=200_000), 1, RULES)
+        self.assertEqual(dust, 0.0)
+
 
 class RiskTests(unittest.TestCase):
     def setUp(self):
@@ -281,10 +327,10 @@ class RiskTests(unittest.TestCase):
         for item in self.patches:
             item.stop()
 
-    def order(self, symbol, qty, side, price, positions=None, stop=99, **acct):
+    def order(self, symbol, qty, side, price, positions=None, stop=99, rules=None, **acct):
         return self.risk.check_order(
             symbol, qty, side, price, account(**acct), positions or [],
-            stop=stop, rules=RULES, day_pnl=acct.get("day_pnl", 0))
+            stop=stop, rules=rules or RULES, day_pnl=acct.get("day_pnl", 0))
 
     def test_fractional_long_is_allowed_and_shorts_are_not(self):
         self.assertIsNone(self.order("btcusd", 0.25, "buy", 100, stop=99))
@@ -347,6 +393,85 @@ class RiskTests(unittest.TestCase):
             self.assertEqual(again.day_pnl(held), 0)
             self.assertIn("BTC/USD", again.plans)
             self.assertTrue(again.paused)
+
+    def test_trade_cap_is_unlimited_at_zero_and_still_enforced_when_set(self):
+        self.risk.day = date(2026, 12, 11)
+        self.risk.trades_today = 100
+        with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 0):
+            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=99))
+        with patch("config.CRYPTO_MAX_TRADES_PER_DAY", None):
+            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=99))
+        with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 3):
+            self.assertIn("Max 3", self.order("BTC/USD", 0.1, "buy", 100, stop=99))
+        self.risk.trades_today = 2
+        with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 3):
+            self.assertIsNone(self.order("BTC/USD", 0.1, "buy", 100, stop=99))
+        # Loss halt, position count, and gross exposure still apply when the cap is off.
+        self.risk.trades_today = 0
+        self.risk.halted_reason = "Crypto daily loss limit hit (-5.00% <= -5%)."
+        with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 0):
+            self.assertIn("Crypto daily loss", self.order("BTC/USD", 0.1, "buy", 100, stop=99))
+
+    def test_counter_rolls_on_the_et_date_not_utc_midnight(self):
+        risk = CryptoRisk(state_path=None)
+        risk.new_day(datetime(2026, 12, 11, 23, 30, tzinfo=timezone.utc), [])  # 18:30 ET
+        risk.record_open("BTC/USD", {"stop": 90, "entry": 100})
+        self.assertEqual(risk.day, date(2026, 12, 11))
+        self.assertEqual(risk.trades_today, 1)
+        # 00:30 UTC is still Dec 11 in New York. A naive timestamp is UTC too.
+        self.assertFalse(risk.new_day(datetime(2026, 12, 12, 0, 30), []))
+        self.assertEqual(risk.day, date(2026, 12, 11))
+        self.assertEqual(risk.trades_today, 1)
+        self.assertFalse(risk.new_day("2026-12-12T00:30:00Z", []))
+        self.assertEqual(risk.trades_today, 1)
+        held = [crypto_pos("BTC/USD", 0.1, 100, unrealized=5)]
+        self.assertTrue(risk.new_day(datetime(2026, 12, 12, 5, 5, tzinfo=timezone.utc), held))
+        self.assertEqual(risk.day, date(2026, 12, 12))
+        self.assertEqual(risk.trades_today, 0)
+        self.assertEqual(risk.basis["BTC/USD"], 5)
+        self.assertIn("BTC/USD", risk.plans)
+        # July is EDT (UTC-4), so the boundary is 04:00 UTC rather than 05:00.
+        risk.day = date(2026, 7, 11)
+        risk.trades_today = 4
+        self.assertFalse(risk.new_day(datetime(2026, 7, 12, 3, 30, tzinfo=timezone.utc), []))
+        self.assertEqual(risk.day, date(2026, 7, 11))
+        self.assertEqual(risk.trades_today, 4)
+        self.assertTrue(risk.new_day(datetime(2026, 7, 12, 4, 30, tzinfo=timezone.utc), []))
+        self.assertEqual(risk.day, date(2026, 7, 12))
+        self.assertEqual(risk.trades_today, 0)
+
+    def test_usd_cash_blocks_a_buy_that_buying_power_would_allow(self):
+        self.assertEqual(
+            self.order("BTC/USD", 10, "buy", 100, stop=99, buying_power=500),
+            "Not enough buying power.")
+        with patch("config.CRYPTO_CASH_BUFFER_PCT", 0):
+            reason = self.order(
+                "BTC/USD", 10, "buy", 100, stop=99, buying_power=200_000, cash=500)
+        self.assertIn("Not enough USD cash", reason)
+        self.assertIn("500.00", reason)
+
+    def test_live_increment_quantities_pass_and_the_float_check_does_not(self):
+        # These are on the 1e-9 grid. Dividing the float by 1e-9 is not an integer,
+        # which is the reject from the AVAX / UNI / DOT logs.
+        edges = {
+            "AVAX/USD": "2200.414820568",
+            "UNI/USD": "4321.123456789",
+            "DOT/USD": "5678.901234567",
+        }
+        increment = "0.000000001"
+        rules = dict(RULES, min_trade_increment=Decimal(increment), min_order_size=Decimal(increment))
+        with patch("config.CRYPTO_WATCHLIST", list(edges)):
+            for symbol, qty in edges.items():
+                self.assertTrue(_float_increment_rejects(qty, increment), symbol)
+                floored = quantize_qty(Decimal(qty) + Decimal("0.0000000004"), increment)
+                self.assertEqual(format_qty(floored, increment), qty)
+                self.assertEqual(format_qty(qty, increment), qty)
+                self.assertTrue(is_increment_multiple(floored, increment))
+                self.assertTrue(is_increment_multiple(qty, increment))
+                self.assertFalse(is_increment_multiple(Decimal(qty) + Decimal("0.0000000004"), increment))
+                self.assertIsNone(self.order(
+                    symbol, floored, "buy", 1, stop=0.99, rules=rules,
+                    buying_power=1_000_000))
 
 
 class SignalTests(unittest.TestCase):
@@ -573,6 +698,156 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(stops[0][1], "BTC/USD")
         self.assertLess(stops[0][4], stops[0][3])  # sell limit sits under the stop
 
+    def test_open_count_resets_at_et_midnight_not_utc(self):
+        trader, broker = self.trader([signal("BTC/USD")])
+        # 18:30 ET on Dec 11. The UTC date is still Dec 11.
+        trader.step(datetime(2026, 12, 11, 23, 30, tzinfo=timezone.utc))
+        self.assertEqual(trader.risk.day, date(2026, 12, 11))
+        self.assertEqual(trader.risk.trades_today, 1)
+        self.assertIn("BTC/USD", trader.risk.plans)
+        # 19:30 ET, already Dec 12 on the UTC clock. The counter must stay.
+        broker.rows = []
+        trader.step(datetime(2026, 12, 12, 0, 30, tzinfo=timezone.utc))
+        self.assertEqual(trader.risk.day, date(2026, 12, 11))
+        self.assertEqual(trader.risk.trades_today, 1)
+        self.assertIn("BTC/USD", trader.risk.plans)
+        trader.risk.trades_today = 40
+        trader.risk.halted_reason = "Crypto daily loss limit hit (test)."
+        trader.step(datetime(2026, 12, 12, 5, 5, tzinfo=timezone.utc))  # 00:05 ET
+        self.assertEqual(trader.risk.day, date(2026, 12, 12))
+        self.assertEqual(trader.risk.trades_today, 0)
+        self.assertIsNone(trader.risk.halted_reason)
+        self.assertIn("BTC/USD", trader.risk.plans)
+        # July is EDT (UTC-4). 03:30 UTC is still the previous evening.
+        trader.risk.day = date(2026, 7, 11)
+        trader.risk.trades_today = 7
+        trader.step(datetime(2026, 7, 12, 3, 30, tzinfo=timezone.utc))
+        self.assertEqual(trader.risk.day, date(2026, 7, 11))
+        self.assertEqual(trader.risk.trades_today, 7)
+        trader.step(datetime(2026, 7, 12, 4, 30, tzinfo=timezone.utc))
+        self.assertEqual(trader.risk.day, date(2026, 7, 12))
+        self.assertEqual(trader.risk.trades_today, 0)
+
+    def test_unlimited_cap_keeps_trading_and_a_set_cap_still_stops(self):
+        when = datetime(2026, 12, 12, 18, 0, tzinfo=timezone.utc)
+        trader, broker = self.trader([signal("BTC/USD")])
+        trader.risk.day = date(2026, 12, 12)
+        trader.risk.trades_today = 40
+        with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 0):
+            trader.cycle(when)
+        self.assertEqual([e[1] for e in broker.events if e[0] == "market"], ["BTC/USD"])
+        self.assertEqual(trader.risk.trades_today, 41)
+
+        trader, broker = self.trader([signal("ETH/USD", entry=50, stop=49, target=51.5)])
+        trader.risk.day = date(2026, 12, 12)
+        trader.risk.trades_today = 3
+        logs = []
+        with patch("config.CRYPTO_MAX_TRADES_PER_DAY", 3), \
+                patch("agent.log", lambda kind, **data: logs.append((kind, data))):
+            trader.cycle(when)
+        self.assertFalse(any(e[0] == "market" for e in broker.events))
+        self.assertTrue(any(
+            kind == "crypto_blocked" and "Max 3" in data.get("why", "") for kind, data in logs))
+
+    def test_buy_sizes_down_to_available_usd(self):
+        equity = 12528.01 / 0.25
+        cash = 10967.11
+        price = 10
+        trader, broker = self.trader([
+            signal("BTC/USD", entry=price, stop=price - 0.1, target=price + 0.2),
+        ])
+        broker.account_state = account(equity=equity, cash=cash, buying_power=200_000)
+        when = datetime(2026, 12, 12, 18, 0, tzinfo=timezone.utc)
+        with patch("config.CRYPTO_CASH_BUFFER_PCT", 0.5):
+            trader.cycle(when)
+        markets = [e for e in broker.events if e[0] == "market"]
+        self.assertEqual(len(markets), 1)
+        notional = markets[0][2] * price
+        self.assertLess(notional, cash)
+        self.assertLess(notional, 12528.01)
+        self.assertGreater(notional, 10_000)
+        self.assertTrue(is_increment_multiple(markets[0][2], RULES["min_trade_increment"]))
+
+    def test_later_buy_in_the_cycle_sees_cash_already_reserved(self):
+        trader, broker = self.trader([
+            signal("BTC/USD", score=90, entry=100, stop=99, target=101.5),
+            signal("ETH/USD", score=80, entry=100, stop=99, target=101.5),
+        ])
+        broker.account_state = account(equity=100_000, cash=25_000, buying_power=200_000)
+        broker.rules = dict(RULES, min_notional=500)
+        when = datetime(2026, 12, 12, 18, 0, tzinfo=timezone.utc)
+        with patch("config.CRYPTO_CASH_BUFFER_PCT", 0.5):
+            trader.cycle(when)
+        markets = [e for e in broker.events if e[0] == "market"]
+        self.assertEqual([e[1] for e in markets], ["BTC/USD"])
+        self.assertGreater(markets[0][2] * 100, 20_000)
+        self.assertLess(markets[0][2] * 100, 25_000)
+
+    def test_insufficient_usd_from_the_broker_does_not_retry_the_cycle(self):
+        trader, broker = self.trader([
+            signal("BTC/USD", score=90),
+            signal("ETH/USD", score=80, entry=50, stop=49, target=51.5),
+        ])
+        broker.account_state = account(cash=100_000, buying_power=200_000)
+
+        def boom(symbol, qty, side):
+            broker.events.append(("market", symbol, qty, side))
+            raise RuntimeError(
+                "insufficient balance for USD (requested: 12528.01, available: 10967.11)")
+
+        broker.crypto_market_order = boom
+        logs = []
+        with patch("agent.log", lambda kind, **data: logs.append(kind)):
+            trader.cycle(datetime(2026, 12, 12, 18, 0, tzinfo=timezone.utc))
+        self.assertEqual([e[1] for e in broker.events if e[0] == "market"], ["BTC/USD"])
+        self.assertNotIn("crypto_error", logs)
+        self.assertIn("crypto_blocked", logs)
+
+    def test_account_log_carries_equity_and_pnl_without_a_line_every_cycle(self):
+        held = [crypto_pos("BTC/USD", 0.2, 100, unrealized=12.5)]
+        stock = {"symbol": "AAPL", "qty": 10, "side": "long", "asset_class": "us_equity",
+                 "market_value": 1100, "unrealized_pnl": -4.25, "price": 110}
+        trader, broker = self.trader([], held + [stock])
+        broker.account_state = account(
+            equity=100_000, cash=40_000, buying_power=80_000,
+            day_pnl=-25.5, day_pnl_pct=-0.0255,
+            non_marginable_buying_power=40_000,
+        )
+        logs = []
+
+        def capture(kind, **data):
+            logs.append((kind, data))
+
+        start = datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)
+        with patch("config.CRYPTO_ACCOUNT_LOG_MINUTES", 5), patch("agent.log", capture):
+            trader.cycle(start)
+            first = [data for kind, data in logs if kind == "crypto_account"]
+            self.assertEqual(len(first), 1)
+            snap = first[0]
+            self.assertEqual(snap["equity"], 100_000)
+            self.assertEqual(snap["cash"], 40_000)
+            self.assertEqual(snap["buying_power"], 80_000)
+            self.assertEqual(snap["day_pnl"], -25.5)
+            self.assertEqual(snap["day_pnl_pct"], -0.0255)
+            self.assertEqual(snap["crypto_day_pnl"], 0)  # baselined at the ET open
+            self.assertEqual(snap["crypto_unrealized"], 12.5)
+            self.assertEqual(snap["equity_unrealized"], -4.25)
+            self.assertEqual(snap["non_marginable_buying_power"], 40_000)
+            logs.clear()
+            held[0]["unrealized_pnl"] = 30
+            trader.cycle(start + timedelta(seconds=30))
+            self.assertEqual([kind for kind, _data in logs if kind == "crypto_account"], [])
+            broker.account_state["cash"] = 25_000
+            trader.cycle(start + timedelta(minutes=2))
+            moved = [data for kind, data in logs if kind == "crypto_account"]
+            self.assertEqual(len(moved), 1)
+            self.assertEqual(moved[0]["cash"], 25_000)
+            self.assertEqual(moved[0]["crypto_unrealized"], 30)
+            logs.clear()
+            trader.cycle(start + timedelta(minutes=8))
+            due = [kind for kind, _data in logs if kind == "crypto_account"]
+            self.assertEqual(due, ["crypto_account"])
+
 
 class BrokerCryptoTests(unittest.TestCase):
     def test_order_builders_follow_the_crypto_rules(self):
@@ -596,6 +871,26 @@ class BrokerCryptoTests(unittest.TestCase):
         self.assertEqual(stop.stop_price, 100)
         self.assertEqual(stop.limit_price, 99.5)
         self.assertIsNone(stop.order_class)
+
+    def test_order_payload_qty_is_the_exact_decimal_string(self):
+        edges = {
+            "AVAX/USD": ("2200.4148205689", "2200.414820568"),
+            "UNI/USD": ("4321.1234567894", "4321.123456789"),
+            "DOT/USD": ("5678.9012345678", "5678.901234567"),
+        }
+        for symbol, (raw, expected) in edges.items():
+            order = build_crypto_order(symbol, raw, "buy", increment="1e-9")
+            fields = exact_qty_fields(order, format_qty(raw, "1e-9"))
+            self.assertEqual(fields["qty"], expected)
+            self.assertIsInstance(fields["qty"], str)
+            self.assertEqual(json.dumps(fields["qty"]), f'"{expected}"')
+            self.assertTrue(is_increment_multiple(fields["qty"], "1e-9"))
+            self.assertTrue(_float_increment_rejects(expected, "1e-9"))
+
+        stop = build_crypto_stop_limit("DOT/USD", "5678.9012345678", 4.5, 4.4, increment="1e-9")
+        fields = exact_qty_fields(stop, format_qty("5678.9012345678", "1e-9"))
+        self.assertEqual(fields["qty"], "5678.901234567")
+        self.assertEqual(fields["side"].value, "sell")
 
     def test_snapshot_uses_crypto_bars_and_quotes(self):
         seen = {}
@@ -765,6 +1060,82 @@ class BrokerCryptoTests(unittest.TestCase):
         self.assertEqual(broker.close_equities(), ["AAPL"])
         self.assertEqual(broker.closed, ["AAPL"])
 
+    def test_market_order_posts_a_quantized_qty_string(self):
+        class Asset:
+            tradable = True
+            shortable = False
+            fractionable = True
+            min_order_size = "0.000000001"
+            min_trade_increment = "0.000000001"
+            price_increment = "0.0001"
+
+            def __init__(self, symbol):
+                self.symbol = symbol
+
+        class Trading:
+            def __init__(self):
+                self.payloads = []
+
+            def get_asset(self, symbol):
+                return Asset(symbol)
+
+            def submit_order(self, order_data):
+                data = order_data.to_request_fields()
+                self.payloads.append(data)
+                return type("O", (), {
+                    "id": "1", "status": "accepted", "filled_qty": data["qty"],
+                })()
+
+        trading = Trading()
+        broker = Broker.__new__(Broker)
+        broker.trading = trading
+        broker._crypto_assets = {}
+        cases = {
+            "AVAX/USD": ("2200.4148205689", "2200.414820568"),
+            "UNI/USD": ("4321.1234567894", "4321.123456789"),
+            "DOT/USD": ("5678.9012345678", "5678.901234567"),
+        }
+        for symbol, (raw, expected) in cases.items():
+            broker._crypto_assets.clear()
+            result = broker.crypto_market_order(symbol, raw, "buy")
+            payload = trading.payloads[-1]
+            self.assertIsInstance(payload["qty"], str)
+            self.assertEqual(payload["qty"], expected)
+            self.assertEqual(json.dumps({"qty": payload["qty"]}), json.dumps({"qty": expected}))
+            self.assertTrue(is_increment_multiple(payload["qty"], "1e-9"))
+            self.assertEqual(result["filled_qty"], float(expected))
+        broker.crypto_stop_limit("DOT/USD", "5678.9012345678", 4.5, 4.4)
+        self.assertEqual(trading.payloads[-1]["qty"], "5678.901234567")
+
+    def test_account_snapshot_includes_non_marginable_buying_power(self):
+        class Account:
+            equity = "100000"
+            last_equity = "99000"
+            cash = "10967.11"
+            buying_power = "200000"
+            non_marginable_buying_power = "10967.11"
+            multiplier = "2"
+            daytrading_buying_power = "0"
+            shorting_enabled = False
+            pattern_day_trader = False
+            daytrade_count = 0
+            trading_blocked = False
+            account_blocked = False
+
+        broker = Broker.__new__(Broker)
+
+        class Trading:
+            def get_account(self):
+                return Account()
+
+        broker.trading = Trading()
+        snap = broker.account()
+        self.assertEqual(snap["cash"], 10967.11)
+        self.assertEqual(snap["buying_power"], 200_000)
+        self.assertEqual(snap["non_marginable_buying_power"], 10967.11)
+        self.assertEqual(snap["day_pnl"], 1000)
+        self.assertIn("day_pnl_pct", snap)
+
 
 class EquityFlattenTests(unittest.TestCase):
     def test_stock_close_does_not_flatten_crypto(self):
@@ -869,6 +1240,11 @@ class DashboardTests(unittest.TestCase):
         books = {p["symbol"]: p["asset_class"] for p in body["positions"]}
         self.assertEqual(books["AAPL"], "us_equity")
         self.assertEqual(books["BTC/USD"], "crypto")
+        page_path = os.path.join(os.path.dirname(__file__), "..", "static", "index.html")
+        with open(page_path) as page_file:
+            page = page_file.read()
+        self.assertIn("unlimited", page)
+        self.assertIn("no daily open cap", page)
 
     def test_kill_switch_and_crypto_controls(self):
         dashboard.PASSWORD = ""

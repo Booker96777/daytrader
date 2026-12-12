@@ -1,54 +1,257 @@
 """Risk limits for the 24/7 crypto book.
 
-The numbers match the stock aggression profile (25% / 8 names / 150% gross /
-30 opens / 5% daily loss on high) but they apply to crypto positions only.
-Crypto is long-only, fractional, and not subject to the pattern-day-trader rule.
-The daily loss is the crypto book's own P&L over the current ET calendar day,
-including nights and weekends, not Alpaca's equity-session day P&L.
+The size, concurrency, and gross caps match the stock aggression profile
+(25% / 8 names / 150% gross / 5% daily loss on high) but they apply to crypto
+positions only. On high aggression the daily open cap is unlimited unless
+CRYPTO_MAX_TRADES_PER_DAY is set. Crypto is long-only, fractional, and not
+subject to the pattern-day-trader rule. The daily loss is the crypto book's
+own P&L over the current ET calendar day, including nights and weekends, not
+Alpaca's equity-session day P&L.
 """
 import json
 import os
-from datetime import date
-
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_DOWN
 
 import config
+from clocks import ET as _ET
 from config import is_crypto_position, normalize_crypto_symbol
 
-
-def _decimal_places(increment):
-    text = f"{Decimal(str(increment)).normalize():f}"
-    if "." not in text:
-        return 0
-    return len(text.split(".", 1)[1])
+# Used when an asset lookup did not return a trade increment. Alpaca crypto
+# increments are commonly 1e-8 or finer; flooring here still drops float dust.
+_DEFAULT_INCREMENT = Decimal("0.00000001")
+_CASH_KEYS = ("non_marginable_buying_power", "cash")
 
 
-def quantize_qty(qty, increment):
-    """Floor `qty` to the asset's trade increment. Returns a float the API can accept."""
+def _to_decimal(value):
+    """Decimal from a number or numeric string. Floats use their shortest repr."""
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, bool) or value is None:
+        return None
     try:
-        qty = Decimal(str(qty))
+        return Decimal(str(value).strip())
     except Exception:
-        return 0.0
-    if qty <= 0:
-        return 0.0
-    if increment is None or float(increment) <= 0:
-        inc = Decimal("0.00000001")
-    else:
-        inc = Decimal(str(increment))
-    if inc <= 0:
-        return 0.0
-    steps = (qty / inc).to_integral_value(rounding=ROUND_DOWN)
-    out = steps * inc
+        return None
+
+
+def _increment_decimal(increment):
+    inc = _to_decimal(increment)
+    if inc is None or inc <= 0:
+        return _DEFAULT_INCREMENT
+    return inc
+
+
+def _quantum(increment):
+    """Smallest decimal place of `increment`, so format() does not add digits."""
+    inc = _increment_decimal(increment).normalize()
+    places = max(-inc.as_tuple().exponent, 0)
+    return Decimal("1").scaleb(-places)
+
+
+def quantize_qty_decimal(qty, increment=None):
+    """Floor `qty` to a Decimal multiple of the trade increment."""
+    q = _to_decimal(qty)
+    if q is None or q <= 0:
+        return Decimal("0")
+    inc = _increment_decimal(increment)
+    steps = (q / inc).to_integral_value(rounding=ROUND_DOWN)
+    if steps <= 0:
+        return Decimal("0")
+    out = (steps * inc).quantize(_quantum(inc), rounding=ROUND_DOWN)
     if out <= 0:
+        return Decimal("0")
+    return out
+
+
+def format_qty(qty, increment=None):
+    """Fixed-point qty string with no exponent and no trailing float dust."""
+    out = quantize_qty_decimal(qty, increment)
+    if out <= 0:
+        return "0"
+    text = format(out, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def quantize_qty(qty, increment=None):
+    """Floor `qty` to the asset's trade increment.
+
+    The float is the shortest round-trip of that Decimal, so a later
+    `Decimal(str(qty))` is still an exact multiple. Alpaca's order body should
+    still send `format_qty` rather than the float.
+    """
+    text = format_qty(qty, increment)
+    if text == "0":
         return 0.0
-    return round(float(out), _decimal_places(inc))
+    return float(text)
 
 
-def crypto_qty_for(price, stop, account, size_factor=1.0, rules=None, day_pnl=0.0):
-    """Fractional qty that fits the name cap, buying power, min size, and loss room.
+def is_increment_multiple(qty, increment):
+    """True when `qty` is an exact Decimal multiple of `increment`.
+
+    Float division is not used. A qty such as 2200.414820568 against a 1e-9
+    increment is exact in Decimal and inexact in binary, and the binary test
+    rejects it.
+    """
+    if increment is None:
+        return True
+    inc = _to_decimal(increment)
+    if inc is None or inc <= 0:
+        return True
+    q = _to_decimal(qty)
+    if q is None or q <= 0:
+        return False
+    ratio = q / inc
+    return ratio == ratio.to_integral_value()
+
+
+def decimal_text(value):
+    dec = _to_decimal(value)
+    if dec is None:
+        return str(value)
+    text = format(dec, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _buffer_pct():
+    try:
+        pct = float(config.CRYPTO_CASH_BUFFER_PCT)
+    except (TypeError, ValueError):
+        return 0.0
+    if pct <= 0:
+        return 0.0
+    if pct >= 100:
+        return 100.0
+    return pct
+
+
+def _present_amount(account, key):
+    if not account or key not in account:
+        return None
+    raw = account.get(key)
+    if raw is None or raw == "":
+        return None
+    amount = _to_decimal(raw)
+    if amount is None:
+        return None
+    if amount < 0:
+        return Decimal("0")
+    return amount
+
+
+def cash_known(account):
+    """True when the snapshot has a USD cash figure, not only margin buying power."""
+    return any(_present_amount(account, key) is not None for key in _CASH_KEYS)
+
+
+def spendable_usd(account, reserved=0.0):
+    """USD that can back a crypto buy.
+
+    Crypto is non-marginable, so cash and non-marginable buying power cap the
+    order even when equity buying power is larger. `reserved` is notional
+    already committed to buys earlier in this cycle. A small buffer
+    (CRYPTO_CASH_BUFFER_PCT) is left for fees and slippage only when a cash
+    figure is present. With buying power alone, the full figure is usable so
+    equity-style sizing stays exact.
+    """
+    account = account or {}
+    cash_like = [amount for key in _CASH_KEYS if (amount := _present_amount(account, key)) is not None]
+    buying_power = _present_amount(account, "buying_power")
+    if cash_like:
+        raw = min(cash_like)
+        if buying_power is not None:
+            raw = min(raw, buying_power)
+        buffered = True
+    elif buying_power is not None:
+        raw = buying_power
+        buffered = False
+    else:
+        raw = Decimal("0")
+        buffered = False
+    hold = _to_decimal(reserved)
+    if hold is not None and hold > 0:
+        raw -= hold
+    if raw <= 0:
+        return 0.0
+    if buffered:
+        pct = _buffer_pct()
+        if pct >= 100:
+            return 0.0
+        if pct > 0:
+            raw *= (Decimal("1") - Decimal(str(pct)) / Decimal("100"))
+    if raw <= 0:
+        return 0.0
+    return float(raw)
+
+
+def _over_budget(qty, price, budget):
+    if budget is None:
+        return False
+    qty_dec = _to_decimal(qty)
+    price_dec = _to_decimal(price)
+    cap = _to_decimal(budget)
+    if qty_dec is None or price_dec is None or cap is None:
+        return False
+    return qty_dec * price_dec > cap + Decimal("0.000001")
+
+
+def _fit_budget(qty, price, budget, increment):
+    """Floor once more so Decimal(qty) * price cannot sit a hair over the cash."""
+    if qty <= 0 or budget is None or not _over_budget(qty, price, budget):
+        return qty
+    qty = quantize_qty(_to_decimal(budget) / _to_decimal(price), increment)
+    if qty > 0 and _over_budget(qty, price, budget):
+        qty = quantize_qty(_to_decimal(qty) - _increment_decimal(increment), increment)
+    if qty > 0 and _over_budget(qty, price, budget):
+        return 0.0
+    return qty
+
+
+def _trading_day(day):
+    """ET calendar date. Datetimes convert; a bare date is already that day.
+
+    UTC midnight is still the previous ET date during Eastern evening, so a
+    timezone-aware timestamp is converted before the date is taken. Naive
+    timestamps are UTC, which is the clock the process runs on.
+    """
+    if isinstance(day, datetime):
+        if day.tzinfo is None:
+            day = day.replace(tzinfo=timezone.utc)
+        return day.astimezone(_ET).date()
+    if isinstance(day, date):
+        return day
+    if isinstance(day, str):
+        text = day.strip()
+        if len(text) <= 10:
+            return date.fromisoformat(text)
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return _trading_day(parsed)
+    raise TypeError(f"trading day must be a date or timestamp, got {type(day).__name__}")
+
+
+def daily_trade_cap():
+    """Positive cap, or 0 when crypto opens are unlimited (0 / None)."""
+    cap = config.CRYPTO_MAX_TRADES_PER_DAY
+    if cap is None:
+        return 0
+    try:
+        cap = int(cap)
+    except (TypeError, ValueError):
+        return 0
+    return cap if cap > 0 else 0
+
+
+def crypto_qty_for(price, stop, account, size_factor=1.0, rules=None, day_pnl=0.0,
+                   reserved_usd=0.0):
+    """Fractional qty that fits the name cap, USD cash, min size, and loss room.
 
     Same envelope as shares_for, without the whole-share floor. A result below
     Alpaca's min qty or min notional is 0 so the caller skips the order.
+    `reserved_usd` is notional already committed to buys in this cycle.
     """
     rules = rules or {}
     try:
@@ -61,10 +264,10 @@ def crypto_qty_for(price, stop, account, size_factor=1.0, rules=None, day_pnl=0.
         return 0.0
     equity = float(account.get("equity") or 0)
     notional = equity * config.CRYPTO_MAX_POSITION_PCT / 100 * factor
-    buying_power = float(account.get("buying_power") or 0)
-    qty = notional / price
-    if buying_power > 0:
-        qty = min(qty, buying_power / price)
+    budget = spendable_usd(account, reserved_usd)
+    if budget <= 0:
+        return 0.0
+    qty = min(notional / price, budget / price)
     risk_per_unit = abs(price - stop)
     if risk_per_unit <= 0:
         return 0.0
@@ -74,6 +277,7 @@ def crypto_qty_for(price, stop, account, size_factor=1.0, rules=None, day_pnl=0.
     qty = min(qty, room / risk_per_unit)
     increment = rules.get("min_trade_increment")
     qty = quantize_qty(qty, increment)
+    qty = _fit_budget(qty, price, budget, increment)
     min_qty = float(rules.get("min_order_size") or 0)
     min_notional = float(rules.get("min_notional") or config.CRYPTO_MIN_NOTIONAL or 0)
     if qty <= 0:
@@ -114,8 +318,7 @@ class CryptoRisk:
         Positions that were already open are baselined at their current
         unrealized P&L so only movement after the roll counts toward the halt.
         """
-        if isinstance(day, str):
-            day = date.fromisoformat(day)
+        day = _trading_day(day)
         if day == self.day:
             return False
         self.day = day
@@ -169,7 +372,7 @@ class CryptoRisk:
         self.plans = {}
 
     def check_order(self, symbol, qty, side, price, account, positions, stop=None, rules=None,
-                    day_pnl=None):
+                    day_pnl=None, reserved_usd=0.0):
         """Return None if allowed, or a reason string. Closes skip the open caps.
 
         Pattern-day-trader checks are intentionally absent. Shorts are always rejected.
@@ -212,12 +415,14 @@ class CryptoRisk:
             return self.halted_reason
         if account.get("trading_blocked") or account.get("account_blocked"):
             return "Account is blocked from trading."
-        if self.trades_today >= config.CRYPTO_MAX_TRADES_PER_DAY:
-            return f"Max {config.CRYPTO_MAX_TRADES_PER_DAY} crypto trades per day reached."
+        cap = daily_trade_cap()
+        if cap and self.trades_today >= cap:
+            return f"Max {cap} crypto trades per day reached."
 
         increment = rules.get("min_trade_increment")
-        if increment and abs((qty / float(increment)) - round(qty / float(increment))) > 1e-4:
-            return f"Quantity {qty:g} is not a multiple of the {increment:g} trade increment."
+        if increment and not is_increment_multiple(qty, increment):
+            return (f"Quantity {decimal_text(qty)} is not a multiple of the "
+                    f"{decimal_text(increment)} trade increment.")
         min_qty = float(rules.get("min_order_size") or 0)
         if min_qty and qty + 1e-12 < min_qty:
             return f"Quantity {qty:g} is below the minimum order size of {min_qty:g}."
@@ -236,7 +441,11 @@ class CryptoRisk:
         if new_value > cap + 1e-6:
             return (f"Position would be ${new_value:,.0f}, over the "
                     f"{config.CRYPTO_MAX_POSITION_PCT:g}% cap of ${cap:,.0f}.")
-        if qty * price > float(account.get("buying_power") or 0) + 1e-6:
+        budget = spendable_usd(account, reserved_usd)
+        if qty * price > budget + 1e-6:
+            if cash_known(account):
+                return (f"Not enough USD cash (order ${qty * price:,.2f}, "
+                        f"available ${budget:,.2f}).")
             return "Not enough buying power."
 
         gross = sum(abs(float(p.get("market_value") or 0)) for p in crypto_positions) + qty * price
