@@ -100,7 +100,12 @@ def log(kind, **data):
     with _LOG_LOCK:
         with open(config.LOG_FILE, "a") as f:
             f.write(line)
-    print(f"[{entry['ts'][11:]}] {kind}: {json.dumps(data)[:200]}")
+    # Railway stdout is the paper-P&L record. The account line is wider than a
+    # one-symbol trade and has to survive the console clip intact.
+    shown = json.dumps(data)
+    if kind != "crypto_account":
+        shown = shown[:200]
+    print(f"[{entry['ts'][11:]}] {kind}: {shown}")
 
 
 def format_headlines(items):

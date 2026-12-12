@@ -54,6 +54,7 @@ PROFILES = {
             "gap_window_minutes": 20,
             "rolling_range_bars": 60,
         },
+        "crypto_max_trades_per_day": 20,
         "crypto_entries_per_cycle": 1,
     },
     "normal": {
@@ -81,6 +82,7 @@ PROFILES = {
             "gap_window_minutes": 30,
             "rolling_range_bars": 45,
         },
+        "crypto_max_trades_per_day": 25,
         "crypto_entries_per_cycle": 1,
     },
     "high": {
@@ -108,6 +110,8 @@ PROFILES = {
             "gap_window_minutes": 45,
             "rolling_range_bars": 30,
         },
+        # 0 is unlimited. High runs all weekend; a 30-open cap stalls it in under an hour.
+        "crypto_max_trades_per_day": 0,
         "crypto_entries_per_cycle": 2,
     },
 }
@@ -188,6 +192,28 @@ def _pick(env, key, default, cast):
     return cast(str(raw).strip())
 
 
+def _pick_cap(env, key, default):
+    """Daily open cap. 0, negative, none, and unlimited all mean no cap."""
+    raw = env.get(key)
+    if _blank(raw):
+        try:
+            default = int(default)
+        except (TypeError, ValueError):
+            return 0
+        return default if default > 0 else 0
+    text = str(raw).strip().lower()
+    if text in {"none", "unlimited", "inf", "infinity"}:
+        return 0
+    try:
+        value = int(text)
+    except ValueError:
+        try:
+            value = int(float(text))
+        except ValueError:
+            return 0
+    return value if value > 0 else 0
+
+
 def as_clock_time(value):
     """Clock time from a time, a datetime, or 'HH:MM' text.
 
@@ -215,8 +241,11 @@ def resolve_settings(env=None):
     signals = dict(profile["signals"])
     signals["opening_range_minutes"] = _pick(
         env, "OPENING_RANGE_MINUTES", profile["opening_range_minutes"], int)
-    # Crypto uses the same envelope. An explicit MAX_* applies to both books
-    # unless the matching CRYPTO_* variable is set. The crypto cycle follows
+    # Crypto uses the same size envelope. An explicit MAX_POSITION_PCT,
+    # MAX_OPEN_POSITIONS, MAX_GROSS_EXPOSURE_PCT, or DAILY_LOSS_LIMIT_PCT
+    # applies to both books unless the matching CRYPTO_* variable is set.
+    # The daily open cap does not: high is unlimited, and only
+    # CRYPTO_MAX_TRADES_PER_DAY sets a crypto cap. The crypto cycle follows
     # the aggression profile, not CYCLE_MINUTES, so slowing stocks does not
     # slow the 24/7 book.
     max_position_pct = _pick(env, "MAX_POSITION_PCT", profile["max_position_pct"], float)
@@ -247,7 +276,8 @@ def resolve_settings(env=None):
         "crypto_max_position_pct": _pick(env, "CRYPTO_MAX_POSITION_PCT", max_position_pct, float),
         "crypto_max_open_positions": _pick(env, "CRYPTO_MAX_OPEN_POSITIONS", max_open_positions, int),
         "crypto_max_gross_exposure_pct": _pick(env, "CRYPTO_MAX_GROSS_EXPOSURE_PCT", max_gross, float),
-        "crypto_max_trades_per_day": _pick(env, "CRYPTO_MAX_TRADES_PER_DAY", max_trades, int),
+        "crypto_max_trades_per_day": _pick_cap(
+            env, "CRYPTO_MAX_TRADES_PER_DAY", profile["crypto_max_trades_per_day"]),
         "crypto_daily_loss_limit_pct": _pick(env, "CRYPTO_DAILY_LOSS_LIMIT_PCT", daily_loss, float),
         "crypto_entries_per_cycle": _pick(
             env, "CRYPTO_ENTRIES_PER_CYCLE", profile["crypto_entries_per_cycle"], int),
@@ -301,6 +331,11 @@ CRYPTO_DAILY_LOSS_LIMIT_PCT = _S["crypto_daily_loss_limit_pct"]
 CRYPTO_ENTRIES_PER_CYCLE = _S["crypto_entries_per_cycle"]
 # Alpaca rejects crypto orders under $1 notional. The asset's own min qty still applies.
 CRYPTO_MIN_NOTIONAL = float(os.getenv("CRYPTO_MIN_NOTIONAL", "1") or 1)
+# Headroom so a market buy is not rejected for fees or a tick of slippage.
+# 0.5 means half a percent. Applied only when the account snapshot has USD cash.
+CRYPTO_CASH_BUFFER_PCT = float(os.getenv("CRYPTO_CASH_BUFFER_PCT", "0.5") or 0)
+# How often to emit the equity / cash / P&L line. 0 logs every crypto cycle.
+CRYPTO_ACCOUNT_LOG_MINUTES = int(os.getenv("CRYPTO_ACCOUNT_LOG_MINUTES", "5") or 0)
 CRYPTO_STATE_FILE = os.getenv("CRYPTO_STATE_FILE", "crypto_state.json")
 # FINRA pattern-day-trader equity floor. Under this, a 4th day trade is blocked.
 PDT_MIN_EQUITY = 25_000

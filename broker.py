@@ -28,6 +28,7 @@ from alpaca.data.enums import DataFeed
 
 import config
 import crypto_market
+import crypto_risk
 import market
 
 TICK = Decimal("0.01")
@@ -174,26 +175,57 @@ def build_stop_request(symbol, qty, side, stop):
     )
 
 
-def build_crypto_order(symbol, qty, side):
+class _ExactQtyOrder:
+    """Alpaca order whose qty is a decimal string, not a binary float.
+
+    The SDK types qty as float. `json` then emits whatever binary value that
+    float is, and Alpaca rejects quantities that are not a multiple of the
+    asset increment. `to_request_fields` is the dict `submit_order` posts.
+    """
+
+    def __init__(self, order, qty_text):
+        self._order = order
+        self._qty_text = qty_text
+
+    def to_request_fields(self):
+        data = self._order.to_request_fields()
+        data["qty"] = self._qty_text
+        return data
+
+
+def exact_qty_fields(order, qty_text):
+    """Request body with `qty` forced to the exact decimal string."""
+    return _ExactQtyOrder(order, qty_text).to_request_fields()
+
+
+def build_crypto_order(symbol, qty, side, increment=None):
     """Crypto market order. IOC, simple class, no bracket and no position_intent.
 
     DAY, stop-market, trailing stops, and OTO/OCO/bracket are rejected for crypto.
+    `qty` is floored to `increment` so the float on the request matches a valid
+    multiple. Submit through `_ExactQtyOrder` to send the decimal string.
     """
     if side not in ("buy", "sell"):
         raise ValueError("side must be buy or sell")
+    cleaned = crypto_risk.quantize_qty(qty, increment)
+    if cleaned <= 0:
+        raise ValueError("qty must be positive")
     return MarketOrderRequest(
         symbol=config.normalize_crypto_symbol(symbol),
-        qty=float(qty),
+        qty=cleaned,
         side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
         time_in_force=TimeInForce.IOC,
     )
 
 
-def build_crypto_stop_limit(symbol, qty, stop_price, limit_price):
+def build_crypto_stop_limit(symbol, qty, stop_price, limit_price, increment=None):
     """GTC sell stop-limit. The only broker-side protective order crypto supports."""
+    cleaned = crypto_risk.quantize_qty(qty, increment)
+    if cleaned <= 0:
+        raise ValueError("qty must be positive")
     return StopLimitOrderRequest(
         symbol=config.normalize_crypto_symbol(symbol),
-        qty=float(qty),
+        qty=cleaned,
         side=OrderSide.SELL,
         time_in_force=TimeInForce.GTC,
         stop_price=float(stop_price),
@@ -281,16 +313,25 @@ class Broker:
             multiplier = float(multiplier)
         except (TypeError, ValueError):
             multiplier = 1.0
-        return {"equity": equity, "cash": float(a.cash), "buying_power": float(a.buying_power),
-                "start_of_day_equity": last, "day_pnl": equity - last,
-                "day_pnl_pct": (equity - last) / last * 100 if last else 0.0,
-                "shorting_enabled": bool(getattr(a, "shorting_enabled", False)),
-                "multiplier": multiplier,
-                "daytrading_buying_power": float(getattr(a, "daytrading_buying_power", 0) or 0),
-                "pattern_day_trader": bool(getattr(a, "pattern_day_trader", False)),
-                "daytrade_count": int(getattr(a, "daytrade_count", 0) or 0),
-                "trading_blocked": bool(getattr(a, "trading_blocked", False)),
-                "account_blocked": bool(getattr(a, "account_blocked", False))}
+        out = {"equity": equity, "cash": float(a.cash), "buying_power": float(a.buying_power),
+               "start_of_day_equity": last, "day_pnl": equity - last,
+               "day_pnl_pct": (equity - last) / last * 100 if last else 0.0,
+               "shorting_enabled": bool(getattr(a, "shorting_enabled", False)),
+               "multiplier": multiplier,
+               "daytrading_buying_power": float(getattr(a, "daytrading_buying_power", 0) or 0),
+               "pattern_day_trader": bool(getattr(a, "pattern_day_trader", False)),
+               "daytrade_count": int(getattr(a, "daytrade_count", 0) or 0),
+               "trading_blocked": bool(getattr(a, "trading_blocked", False)),
+               "account_blocked": bool(getattr(a, "account_blocked", False))}
+        # Crypto cannot use margin. This is the USD figure Alpaca will actually
+        # check, and it is often below equity buying power.
+        raw_cash = getattr(a, "non_marginable_buying_power", None)
+        if raw_cash is not None and str(raw_cash).strip() != "":
+            try:
+                out["non_marginable_buying_power"] = float(raw_cash)
+            except (TypeError, ValueError):
+                pass
+        return out
 
     def positions(self):
         """Open positions. `qty` is signed (negative for shorts) and `side` is long or short."""
@@ -674,19 +715,35 @@ class Broker:
             rows.append(info)
         return rows
 
+    def _crypto_increment(self, symbol):
+        try:
+            return self.crypto_asset_rules(symbol).get("min_trade_increment")
+        except Exception:
+            return None
+
     def crypto_market_order(self, symbol, qty, side):
+        increment = self._crypto_increment(symbol)
+        order = build_crypto_order(symbol, qty, side, increment=increment)
+        text = crypto_risk.format_qty(qty, increment)
+        if text == "0":
+            raise ValueError(f"Quantity {qty} is below the trade increment.")
         with _MUTATION:
-            order = self.trading.submit_order(build_crypto_order(symbol, qty, side))
-        status = order.status.value if hasattr(order.status, "value") else order.status
-        return {"order_id": str(order.id), "status": str(status),
-                "filled_qty": float(getattr(order, "filled_qty", 0) or 0)}
+            submitted = self.trading.submit_order(_ExactQtyOrder(order, text))
+        status = submitted.status.value if hasattr(submitted.status, "value") else submitted.status
+        return {"order_id": str(submitted.id), "status": str(status),
+                "filled_qty": float(getattr(submitted, "filled_qty", 0) or 0)}
 
     def crypto_stop_limit(self, symbol, qty, stop_price, limit_price):
+        increment = self._crypto_increment(symbol)
+        order = build_crypto_stop_limit(
+            symbol, qty, stop_price, limit_price, increment=increment)
+        text = crypto_risk.format_qty(qty, increment)
+        if text == "0":
+            raise ValueError(f"Quantity {qty} is below the trade increment.")
         with _MUTATION:
-            order = self.trading.submit_order(
-                build_crypto_stop_limit(symbol, qty, stop_price, limit_price))
-        status = order.status.value if hasattr(order.status, "value") else order.status
-        return {"order_id": str(order.id), "status": str(status)}
+            submitted = self.trading.submit_order(_ExactQtyOrder(order, text))
+        status = submitted.status.value if hasattr(submitted.status, "value") else submitted.status
+        return {"order_id": str(submitted.id), "status": str(status)}
 
     def cancel_crypto_orders(self, symbol):
         """Cancel every open order on a crypto pair, slash or slashless.
