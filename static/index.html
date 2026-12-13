@@ -73,6 +73,21 @@
   .bookpos { margin-top: 12px; }
   .recon { margin-top: 10px; color: var(--dim); font: 12px var(--mono); }
   .recon .warn { color: var(--amber); }
+  .charts { margin-top: 12px; }
+  .chartcard .eqhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 8px; }
+  .chartcard .eqnow { font: 600 20px var(--mono); }
+  .chartcard .eqdelta { font: 600 12px var(--mono); color: var(--dim); }
+  .chartcard .rangebar { display: inline-flex; }
+  .chartcard .eqchart { position: relative; touch-action: pan-y; }
+  .chartcard svg.eqsvg { width: 100%; height: 200px; display: block; overflow: hidden; }
+  .chartcard .eqtip { position: absolute; top: 4px; left: 0; pointer-events: none; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: 11px/1.5 var(--mono); display: none; white-space: nowrap; z-index: 3; }
+  .chartcard .eqstatus { margin-top: 6px; }
+  .chartcard .eqlegend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; color: var(--dim); font: 11px var(--mono); }
+  .chartcard .eqlegend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  .chartcard .eqlegend i.entry { border: 2px solid var(--blue); background: var(--panel); }
+  .chartcard .eqlegend i.win { background: var(--green); } .chartcard .eqlegend i.loss { background: var(--red); }
+  @keyframes eqpulse { 0% { opacity: .9; r: 4; } 100% { opacity: 0; r: 11; } }
+  .eqpulse { animation: eqpulse 1.8s ease-out infinite; }
   @media (max-width: 760px) { .books { grid-template-columns: 1fr; } }
   @media (max-width: 520px) {
     .hero .big { font-size: 30px; }
@@ -104,6 +119,24 @@
       <div class="bookcard crypto" id="bookCrypto">
         <h2><span>CRYPTO PAPER BALANCE</span><span class="pill c-dim" id="bookCryptoStatus">—</span></h2>
         <div class="empty">Waiting for the crypto book…</div>
+      </div>
+    </div>
+    <div class="books charts" id="equityCharts">
+      <div class="bookcard stocks chartcard" id="chartStocks" data-book="stocks">
+        <h2><span>STOCKS EQUITY</span><span class="tabs rangebar"><button data-range="1H">1H</button><button data-range="1D" class="on">1D</button><button data-range="7D">7D</button><button data-range="ALL">ALL</button></span></h2>
+        <div class="eqhead"><span class="eqnow">—</span><span class="eqdelta">—</span></div>
+        <div class="eqchart"><svg class="eqsvg" viewBox="0 0 600 200"></svg><div class="eqtip"></div></div>
+        <div class="axis"><span class="eqax0"></span><span class="eqax1"></span></div>
+        <div class="limits eqstatus">Waiting for the first equity snapshot…</div>
+        <div class="eqlegend"><span><i class="entry"></i>entry</span><span><i class="win"></i>profit exit</span><span><i class="loss"></i>loss exit</span></div>
+      </div>
+      <div class="bookcard crypto chartcard" id="chartCrypto" data-book="crypto">
+        <h2><span>CRYPTO EQUITY</span><span class="tabs rangebar"><button data-range="1H">1H</button><button data-range="1D" class="on">1D</button><button data-range="7D">7D</button><button data-range="ALL">ALL</button></span></h2>
+        <div class="eqhead"><span class="eqnow">—</span><span class="eqdelta">—</span></div>
+        <div class="eqchart"><svg class="eqsvg" viewBox="0 0 600 200"></svg><div class="eqtip"></div></div>
+        <div class="axis"><span class="eqax0"></span><span class="eqax1"></span></div>
+        <div class="limits eqstatus">Waiting for the first equity snapshot…</div>
+        <div class="eqlegend"><span><i class="entry"></i>entry</span><span><i class="win"></i>profit exit</span><span><i class="loss"></i>loss exit</span></div>
       </div>
     </div>
     <div class="recon" id="bookRecon"></div>
@@ -290,6 +323,7 @@ function renderBook(name, b) {
 }
 function renderBooks(books) {
   const recon = $("bookRecon");
+  renderEquityCharts(books);
   if (!books || books.error) {
     renderBook("stocks", null); renderBook("crypto", null);
     recon.textContent = books && books.error ? "Virtual books error: " + books.error : "";
@@ -305,6 +339,216 @@ function renderBooks(books) {
     (Math.abs(r.allocation_gap || 0) >= 0.01 ? " · allocation gap " + usd(r.allocation_gap, true) : "") +
     (r.initialized_at ? " · split since " + esc(String(r.initialized_at).slice(0, 16).replace("T", " ")) + " UTC" : "");
 }
+
+// ---- live equity charts (inline SVG, no external scripts) ----
+const EQ_SPAN = {"1H": 3600e3, "1D": 86400e3, "7D": 7 * 86400e3, "ALL": Infinity};
+const EQ_LABEL = {"1H": "past hour", "1D": "past day", "7D": "past 7 days", "ALL": "all time"};
+const EQ_COLOR = {up: "#3ddc97", down: "#ff5c6c", entry: "#5aa9ff", flat: "#7a8a9a"};
+const EQ_PAD = {l: 8, r: 12, t: 16, b: 16};
+const EQ_H = 200;
+const eqCard = {stocks: "chartStocks", crypto: "chartCrypto"};
+function eqSavedRange(name) {
+  try { const v = localStorage.getItem("eqRange:" + name); if (v && EQ_SPAN[v]) return v; } catch (e) {}
+  return "1D";
+}
+const eqState = {};
+["stocks", "crypto"].forEach(n => { eqState[n] = {range: eqSavedRange(n), chart: null, geo: null, over: false, cx: 0, cy: 0}; });
+const etFmt = (ms, o) => new Intl.DateTimeFormat("en-US", Object.assign({timeZone: "America/New_York"}, o)).format(new Date(ms));
+const etClock = ms => etFmt(ms, {hour: "numeric", minute: "2-digit"});
+const etDayTime = ms => etFmt(ms, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
+const etFull = ms => etFmt(ms, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit"}) + " ET";
+
+// Turn the API chart block into what we draw for one range. Pure function.
+function eqModel(range, chart, nowMs) {
+  const pts = ((chart && chart.points) || []).map(p => ({
+    t: Date.parse(p.ts), eq: Number(p.equity), cash: Number(p.cash), dep: Number(p.deployed),
+    day: Number(p.day_pnl), tot: Number(p.total_pnl)
+  })).filter(p => isFinite(p.t) && isFinite(p.eq)).sort((a, b) => a.t - b.t);
+  if (!pts.length) return null;
+  const marks = ((chart && chart.markers) || []).map(m => Object.assign({}, m, {t: Date.parse(m.ts), eq: Number(m.equity)}))
+    .filter(m => isFinite(m.t) && isFinite(m.eq)).sort((a, b) => a.t - b.t);
+  const lastT = pts[pts.length - 1].t;
+  const span = EQ_SPAN[range] || Infinity;
+  const cutoff = span === Infinity ? -Infinity : Math.max(lastT, nowMs || 0) - span;
+  let line = pts.filter(p => p.t >= cutoff);
+  const before = pts.filter(p => p.t < cutoff);
+  const carry = before.length ? before[before.length - 1] : null;
+  let base, startT;
+  if (!line.length) {            // nothing inside the window: show the last known level flat
+    line = [carry]; base = carry.eq; startT = carry.t;
+  } else if (carry) {            // the curve enters the window at the carried-over equity
+    base = carry.eq; startT = cutoff;
+    line = [{t: cutoff, eq: carry.eq, synthetic: true}].concat(line);
+  } else {
+    base = line[0].eq; startT = line[0].t;
+  }
+  if (span === Infinity && chart && chart.baseline !== null && chart.baseline !== undefined && isFinite(Number(chart.baseline))) base = Number(chart.baseline);
+  const last = line[line.length - 1];
+  const delta = last.eq - base;
+  return {
+    range, line, base, startT, endT: last.t, last, delta, pct: base ? delta / base * 100 : 0,
+    marks: marks.filter(m => m.t >= startT - 1000 && m.t <= last.t + 60e3),
+    total: pts.length, totalMarks: marks.length, early: line.length < 3
+  };
+}
+function eqMarkColor(m) {
+  if (m.kind === "entry") return EQ_COLOR.entry;
+  const pnl = Number(m.pnl);
+  if (m.pnl === null || m.pnl === undefined || !isFinite(pnl) || pnl === 0) return EQ_COLOR.flat;
+  return pnl > 0 ? EQ_COLOR.up : EQ_COLOR.down;
+}
+function eqAgo(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return s + "s ago";
+  if (s < 5400) return Math.round(s / 60) + "m ago";
+  if (s < 172800) return Math.round(s / 3600) + "h ago";
+  return Math.round(s / 86400) + "d ago";
+}
+function drawEquity(name) {
+  const st = eqState[name], root = $(eqCard[name]);
+  if (!root) return;
+  const svg = root.querySelector(".eqsvg"), status = root.querySelector(".eqstatus");
+  root.querySelectorAll(".rangebar button").forEach(b => b.classList.toggle("on", b.dataset.range === st.range));
+  const now = Date.now();
+  const model = st.chart ? eqModel(st.range, st.chart, now) : null;
+  st.geo = null;
+  const W = Math.max(240, Math.round(svg.getBoundingClientRect().width || 600)), H = EQ_H;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  if (!model) {
+    svg.innerHTML = '<text x="' + W / 2 + '" y="' + (H / 2) + '" fill="#7a8a9a" text-anchor="middle" font-size="12">' +
+      (st.chart === null ? "Virtual books are off or Alpaca has not answered yet" : "Waiting for the first equity snapshot…") + "</text>";
+    root.querySelector(".eqnow").textContent = "—"; root.querySelector(".eqdelta").textContent = "—";
+    root.querySelector(".eqax0").textContent = root.querySelector(".eqax1").textContent = "";
+    status.textContent = st.chart === null ? "No equity history yet." : "Waiting for the first equity snapshot…";
+    return;
+  }
+  const pl = EQ_PAD.l, pr = EQ_PAD.r, pt = EQ_PAD.t, pb = EQ_PAD.b, iw = W - pl - pr, ih = H - pt - pb;
+  const spanT = model.endT - model.startT, single = spanT < 1000;
+  const ys = model.line.map(p => p.eq).concat(model.marks.map(m => m.eq), [model.base]);
+  let lo = Math.min.apply(null, ys), hi = Math.max.apply(null, ys);
+  const minSpan = Math.max(Math.abs(model.base) * 0.0004, 1);
+  if (hi - lo < minSpan) { const mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
+  const padY = (hi - lo) * 0.08; lo -= padY; hi += padY;
+  const X = t => single ? pl + iw : pl + (t - model.startT) / spanT * iw;
+  const Y = v => pt + (hi - v) / (hi - lo) * ih;
+  const by = Y(model.base), up = model.last.eq >= model.base;
+  const col = up ? EQ_COLOR.up : EQ_COLOR.down;
+  const coords = model.line.map(p => [X(p.t), Y(p.eq), p]);
+  if (single) coords.unshift([pl, coords[0][1], coords[0][2]]);   // flat line across when there is one point
+  const f = n => n.toFixed(1);
+  const line = coords.map((c, i) => (i ? "L" : "M") + f(c[0]) + "," + f(c[1])).join(" ");
+  const area = line + " L" + f(coords[coords.length - 1][0]) + "," + f(by) + " L" + f(coords[0][0]) + "," + f(by) + " Z";
+  const id = "eq-" + name;
+  let out = '<defs>' +
+    '<clipPath id="' + id + '-a"><rect x="0" y="0" width="' + W + '" height="' + f(Math.max(by, 0)) + '"/></clipPath>' +
+    '<clipPath id="' + id + '-b"><rect x="0" y="' + f(by) + '" width="' + W + '" height="' + f(Math.max(H - by, 0)) + '"/></clipPath>' +
+    '<linearGradient id="' + id + '-ga" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="0" y2="' + f(by) + '"><stop offset="0" stop-color="' + EQ_COLOR.up + '" stop-opacity=".30"/><stop offset="1" stop-color="' + EQ_COLOR.up + '" stop-opacity="0"/></linearGradient>' +
+    '<linearGradient id="' + id + '-gb" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="' + H + '" y2="' + f(by) + '"><stop offset="0" stop-color="' + EQ_COLOR.down + '" stop-opacity=".30"/><stop offset="1" stop-color="' + EQ_COLOR.down + '" stop-opacity="0"/></linearGradient></defs>';
+  out += '<path d="' + area + '" fill="url(#' + id + '-ga)" clip-path="url(#' + id + '-a)"/>';
+  out += '<path d="' + area + '" fill="url(#' + id + '-gb)" clip-path="url(#' + id + '-b)"/>';
+  out += '<line class="eqbase" x1="' + pl + '" x2="' + (W - pr) + '" y1="' + f(by) + '" y2="' + f(by) + '" stroke="#4a5a6a" stroke-dasharray="4 4"/>';
+  out += '<path d="' + line + '" fill="none" stroke="' + EQ_COLOR.up + '" stroke-width="2" stroke-linejoin="round" clip-path="url(#' + id + '-a)"/>';
+  out += '<path d="' + line + '" fill="none" stroke="' + EQ_COLOR.down + '" stroke-width="2" stroke-linejoin="round" clip-path="url(#' + id + '-b)"/>';
+  const mgeo = model.marks.map(m => ({x: Math.min(Math.max(X(m.t), pl), W - pr), y: Y(m.eq), m: m}));
+  mgeo.forEach(g => {
+    const c = eqMarkColor(g.m);
+    out += g.m.kind === "entry"
+      ? '<circle class="eqmark entry" cx="' + f(g.x) + '" cy="' + f(g.y) + '" r="4" fill="#121821" stroke="' + c + '" stroke-width="2"/>'
+      : '<circle class="eqmark exit" cx="' + f(g.x) + '" cy="' + f(g.y) + '" r="4.5" fill="' + c + '" stroke="#121821" stroke-width="1.5"/>';
+  });
+  const lx = coords[coords.length - 1][0], ly = coords[coords.length - 1][1];
+  out += '<circle class="eqpulse" cx="' + f(lx) + '" cy="' + f(ly) + '" r="4" fill="' + col + '"/><circle class="eqlive" cx="' + f(lx) + '" cy="' + f(ly) + '" r="3.5" fill="' + col + '" stroke="#121821" stroke-width="1.5"/>';
+  out += '<text x="' + pl + '" y="' + (pt - 4) + '" fill="#7a8a9a" font-size="10" font-family="monospace">' + esc(usd(hi - padY)) + "</text>";
+  out += '<text x="' + pl + '" y="' + (H - 3) + '" fill="#7a8a9a" font-size="10" font-family="monospace">' + esc(usd(lo + padY)) + "</text>";
+  out += '<g class="eqcross" style="display:none"><line y1="0" y2="' + H + '" stroke="#7a8a9a" stroke-width="1"/><circle r="3.5" fill="#d8e1ea" stroke="#121821" stroke-width="1.5"/></g>';
+  svg.innerHTML = out;
+  st.geo = {W, H, model, pts: coords.map(c => ({x: c[0], y: c[1], p: c[2]})), marks: mgeo};
+  const dayFmt = st.range === "1H" || st.range === "1D" ? etClock : etDayTime;
+  root.querySelector(".eqnow").textContent = usd(model.last.eq);
+  const dEl = root.querySelector(".eqdelta");
+  dEl.innerHTML = '<span class="' + cls(model.delta) + '">' + esc(usd(model.delta, true)) + " (" + esc(pctText(model.pct)) + ")</span> " + EQ_LABEL[st.range] +
+    " · baseline " + esc(usd(model.base));
+  root.querySelector(".eqax0").textContent = single ? "" : dayFmt(model.startT) + " ET";
+  root.querySelector(".eqax1").textContent = dayFmt(model.endT) + " ET";
+  const age = now - model.last.t;
+  let text = model.total + " snapshot" + (model.total === 1 ? "" : "s") + " · " + model.marks.length + " trade marker" + (model.marks.length === 1 ? "" : "s") +
+    " in range · updated " + eqAgo(age);
+  if (age > 180e3) text += " (waiting for the next update)";
+  if (model.early) text += " · Early data: the curve fills in as the book moves.";
+  status.textContent = text;
+  if (st.over) eqHover(name, st.cx, st.cy);
+}
+function eqTipHtml(g, hit) {
+  const base = g.model.base;
+  if (hit.m) {
+    const m = hit.m, pnl = m.pnl === null || m.pnl === undefined ? null : Number(m.pnl);
+    const entry = m.kind === "entry";
+    const head = '<b style="color:' + eqMarkColor(m) + '">' + (entry ? "ENTRY" : "EXIT") + "</b> " + esc(String(m.side || "").toUpperCase().replace("_", " ")) + " " + qtyText(m.qty) + " " + esc(m.symbol) + " @ " + priceText(m.price);
+    let t = head + "<br>" + esc(etFull(m.t)) + "<br>Equity " + usd(m.eq) + ' (<span class="' + cls(m.eq - base) + '">' + usd(m.eq - base, true) + "</span> vs range start)";
+    if (m.setup) t += "<br>Setup: " + esc(m.setup);
+    if (m.reason) t += "<br>Reason: " + esc(String(m.reason).slice(0, 120));
+    t += "<br>Realized P&amp;L: " + (pnl === null || !isFinite(pnl) ? "—" : '<span class="' + cls(pnl) + '">' + usd(pnl, true) + "</span>");
+    return t;
+  }
+  const p = hit.p.p;
+  let t = esc(etFull(p.t)) + "<br>Equity " + usd(p.eq) + ' (<span class="' + cls(p.eq - base) + '">' + usd(p.eq - base, true) + "</span> vs range start)";
+  if (isFinite(p.day) && !p.synthetic) t += "<br>Day P&amp;L " + usd(p.day, true) + " · Total " + usd(p.tot, true);
+  return t;
+}
+function eqHover(name, clientX, clientY) {
+  const st = eqState[name], g = st.geo, root = $(eqCard[name]);
+  if (!g || !root) return;
+  const svg = root.querySelector(".eqsvg"), tip = root.querySelector(".eqtip"), r = svg.getBoundingClientRect();
+  if (!r.width) return;
+  const sx = g.W / r.width, mx = (clientX - r.left) * sx, my = (clientY - r.top) * (g.H / (r.height || g.H));
+  let hit = null, best = 14 * 14;
+  g.marks.forEach(k => { const d = (k.x - mx) * (k.x - mx) + (k.y - my) * (k.y - my); if (d <= best) { best = d; hit = {m: k.m, x: k.x, y: k.y}; } });
+  if (!hit) {
+    let bi = 0, bd = Infinity;
+    g.pts.forEach((k, i) => { const d = Math.abs(k.x - mx); if (d < bd) { bd = d; bi = i; } });
+    const k = g.pts[bi];
+    hit = {p: k, x: k.x, y: k.y};
+  }
+  const cross = svg.querySelector(".eqcross");
+  if (cross) {
+    cross.style.display = "";
+    cross.querySelector("line").setAttribute("x1", hit.x); cross.querySelector("line").setAttribute("x2", hit.x);
+    cross.querySelector("circle").setAttribute("cx", hit.x); cross.querySelector("circle").setAttribute("cy", hit.y);
+  }
+  tip.innerHTML = eqTipHtml(g, hit);
+  tip.style.display = "block";
+  const px = hit.x / sx;
+  tip.style.left = Math.max(0, Math.min(px - tip.offsetWidth / 2, r.width - tip.offsetWidth)) + "px";
+}
+function eqLeave(name) {
+  const st = eqState[name], root = $(eqCard[name]);
+  st.over = false;
+  root.querySelector(".eqtip").style.display = "none";
+  const c = root.querySelector(".eqcross"); if (c) c.style.display = "none";
+}
+function renderEquityCharts(books) {
+  ["stocks", "crypto"].forEach(name => {
+    const b = books && !books.error ? books[name] : null;
+    eqState[name].chart = b && b.chart ? b.chart : null;
+    drawEquity(name);
+  });
+}
+["stocks", "crypto"].forEach(name => {
+  const root = $(eqCard[name]), svg = root.querySelector(".eqsvg"), st = eqState[name];
+  root.querySelectorAll(".rangebar button").forEach(b => b.addEventListener("click", () => {
+    st.range = b.dataset.range;
+    try { localStorage.setItem("eqRange:" + name, st.range); } catch (e) {}
+    drawEquity(name);
+  }));
+  const move = ev => { const t = ev.touches ? ev.touches[0] : ev; st.over = true; st.cx = t.clientX; st.cy = t.clientY; eqHover(name, t.clientX, t.clientY); };
+  svg.addEventListener("mousemove", move);
+  svg.addEventListener("touchstart", move, {passive: true});
+  svg.addEventListener("touchmove", move, {passive: true});
+  svg.addEventListener("mouseleave", () => eqLeave(name));
+  svg.addEventListener("touchend", () => eqLeave(name));
+});
+let eqResizeTimer = null;
+window.addEventListener("resize", () => { clearTimeout(eqResizeTimer); eqResizeTimer = setTimeout(() => { drawEquity("stocks"); drawEquity("crypto"); }, 150); });
 
 function drawCurve() {
   const pts = (last && (range === "today" ? last.equity_today : last.equity_month)) || [];

@@ -6,3 +6,4 @@ setup_pnl.json
 venv/
 virtual_books.json
 .venv/
+virtual_books_history.json

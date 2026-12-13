@@ -30,8 +30,14 @@ Env vars (read only when the books are first created):
 
 * VIRTUAL_BOOKS_ENABLED   default on. Off keeps the old single-account sizing.
 * VIRTUAL_BOOKS_FILE      default virtual_books.json
+* EQUITY_HISTORY_FILE     default virtual_books_history.json next to the books
+                          file (so a /data volume keeps it across redeploys)
 * STOCK_STARTING_EQUITY / CRYPTO_STARTING_EQUITY   dollar amounts
 * STOCK_ALLOCATION_PCT / CRYPTO_ALLOCATION_PCT     percent of Alpaca equity
+
+Each book also keeps a persisted equity curve and one trade marker per fill
+(see equity_history.py) for the dashboard charts. That recorder only reads the
+figures computed here; it never changes cash, sizing, risk, or orders.
 
 Nothing here submits an order or changes a stop.
 """
@@ -43,6 +49,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import config
+import equity_history
 
 _ET = ZoneInfo("America/New_York")
 BOOKS = ("stocks", "crypto")
@@ -158,6 +165,39 @@ def starting_allocation(alpaca_equity, env=None):
     return max(stock_eq, 0.0), max(crypto_eq, 0.0)
 
 
+def _basis_from_positions(positions):
+    out = {}
+    for p in positions or []:
+        qty = _signed_qty(p)
+        avg = p.get("avg_entry")
+        if abs(qty) > 0 and avg not in (None, ""):
+            out[_pos_key(p)] = (qty, float(avg))
+    return out
+
+
+def _ledger_context(book, symbol, when):
+    """Best-effort (setup, reason) for a fill from the per-setup ledger.
+
+    Entries read the open lot. Exits read the newest closed trade for that
+    symbol if it closed within 15 minutes of the fill, else fall back to the
+    open lot, else (None, "") - a broker-side stop has no ledger entry.
+    """
+    import setup_pnl
+    ledger = setup_pnl.get_ledger()
+    klass = "crypto" if book == "crypto" else "stock"
+    key = f"{klass}:{symbol}"
+    lot = ledger.opens.get(key) or {}
+    stamp = when.timestamp() if when else time.time()
+    for trade in reversed(ledger.trades[-200:]):
+        if trade.get("symbol") != symbol or trade.get("asset_class") != klass:
+            continue
+        closed = _parse_time(trade.get("closed_at"))
+        if closed is not None and -60 <= stamp - closed.timestamp() <= 900:
+            return trade.get("setup"), trade.get("exit_reason") or ""
+        break
+    return lot.get("setup"), lot.get("reason") or ""
+
+
 def _fill_fee(book, side, qty, price):
     if book != "crypto" or str(side).lower() == "buy":
         return 0.0
@@ -171,12 +211,17 @@ def _fill_fee(book, side, qty, price):
 class VirtualBooks:
     """Thread-safe, persisted Stocks and Crypto sub-balances."""
 
-    def __init__(self, path=None, env=None):
+    def __init__(self, path=None, env=None, history_path=None, context=None):
         self.path = path
         self.env = os.environ if env is None else env
         self._lock = threading.RLock()
         self.state = None
         self._last_poll = 0.0
+        if history_path is None:
+            history_path = equity_history.history_path_for(path, self.env)
+        self.history = equity_history.EquityHistory(history_path)
+        # (book, symbol, kind, when) -> (setup, reason). Overridable in tests.
+        self.context = context or _ledger_context
         self.load()
 
     # ---- persistence --------------------------------------------------
@@ -252,7 +297,20 @@ class VirtualBooks:
                 "books": books,
             }
             self.save()
+            for name in BOOKS:
+                try:
+                    self._record_anchor(name, books[name], positions, now)
+                except Exception:
+                    pass  # the chart must never block the books
             return True
+
+    def _record_anchor(self, name, book, positions, now):
+        mine = [p for p in positions or [] if book_for_position(p) == name]
+        self.history.seed_basis(name, _basis_from_positions(mine))
+        start = float(book["starting_equity"])
+        self.history.snapshot(name, equity=start, cash=float(book["cash"]),
+                              deployed=float(book["opening_deployed"]), day_pnl=0.0,
+                              total_pnl=0.0, now=now, force=True)
 
     # ---- fills --------------------------------------------------------
     def apply_fill(self, fill):
@@ -286,7 +344,23 @@ class VirtualBooks:
                 self.state["seen"].append(fid)
                 self.state["seen"] = self.state["seen"][-_SEEN_LIMIT:]
                 self.state["fill_cursor"] = fid
+            try:
+                self._record_marker(name, fid, fill, side, qty, price, fee, when)
+            except Exception:
+                pass  # the chart must never block the books
             return True
+
+    def _record_marker(self, name, fid, fill, side, qty, price, fee, when):
+        now = datetime.now(timezone.utc)
+        symbol = (config.normalize_crypto_symbol(fill.get("symbol")) if name == "crypto"
+                  else str(fill.get("symbol") or "").upper())
+        when = when or now
+        try:
+            setup, reason = self.context(name, symbol, when)
+        except Exception:
+            setup, reason = None, ""
+        self.history.add_marker(name, marker_id=fid or None, symbol=symbol, side=side, qty=qty,
+                                price=price, fee=fee, when=when, reason=reason or "", setup=setup)
 
     def sync_fills(self, broker, force=False):
         """Pull new FILL activities since the cursor. No-op for brokers without them."""
@@ -392,6 +466,7 @@ class VirtualBooks:
                 changed = changed or c
             if changed:
                 self.save()
+            self._record_history(out, positions, now)
             combined = out["stocks"]["equity"] + out["crypto"]["equity"]
             alpaca = float(account.get("equity") or 0) if account else None
             gap = float(self.state.get("allocation_gap") or 0)
@@ -407,6 +482,35 @@ class VirtualBooks:
                 "alpaca_equity_at_start": self.state.get("alpaca_equity_at_start"),
             }
             return out
+
+    def _record_history(self, views, positions, now):
+        """Resolve new fill markers, then write a throttled (or forced) point per book."""
+        try:
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=timezone.utc)
+            for name in BOOKS:
+                view = views[name]
+                hist = self.history
+                if not hist.is_seeded(name):
+                    held = [p for p in positions or [] if book_for_position(p) == name]
+                    hist.seed_basis(name, _basis_from_positions(held))
+                pending = hist.has_pending(name)
+                if pending:
+                    hist.resolve_pending(name, view["equity"], now)
+                hist.snapshot(name, equity=view["equity"], cash=view["cash"],
+                              deployed=view["deployed"], day_pnl=view["day_pnl"],
+                              total_pnl=view["total_pnl"], now=now,
+                              force=pending or not hist.has_points(name))
+        except Exception:
+            pass  # the chart must never block the books
+
+    def chart(self, name):
+        """Equity curve and trade markers for one book (see equity_history.chart)."""
+        with self._lock:
+            baseline = None
+            if self.state is not None and name in self.state["books"]:
+                baseline = float(self.state["books"][name].get("starting_equity") or 0)
+        return self.history.chart(name, baseline)
 
     def refresh(self, broker, account=None, positions=None, now=None):
         """Initialize if needed, pull new fills, and return views()."""

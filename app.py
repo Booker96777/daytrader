@@ -182,6 +182,11 @@ def books_payload(account, positions, crypto_view=None, clock=None):
         stock_status = "running"
     views["stocks"]["status"] = stock_status
     views["stocks"]["halted_reason"] = agent_status.get("crashed")
+    for name in virtual_books.BOOKS:
+        try:
+            views[name]["chart"] = books.chart(name)
+        except Exception as e:  # the curve is a bonus; never fail the books payload
+            views[name]["chart"] = {"points": [], "markers": [], "baseline": None, "error": str(e)}
     return views
 
 
