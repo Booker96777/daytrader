@@ -1520,5 +1520,23 @@ class PriceRoundTests(unittest.TestCase):
         self.assertEqual(round_price(0.123456789), round(0.123456789, 6))
 
 
+class CryptoRequireTrendEnv(unittest.TestCase):
+    def test_require_trend_env_defaults_on_and_parses_false(self):
+        self.assertIs(resolve_settings({})["crypto_require_trend"], True)
+        for raw in ("false", "FALSE", "0", "no", "No", " off "):
+            self.assertIs(resolve_settings({"CRYPTO_REQUIRE_TREND": raw})["crypto_require_trend"], False, raw)
+        for raw in ("true", "TRUE", "1", "yes"):
+            self.assertIs(resolve_settings({"CRYPTO_REQUIRE_TREND": raw})["crypto_require_trend"], True, raw)
+        self.assertIs(resolve_settings({"CRYPTO_REQUIRE_TREND": ""})["crypto_require_trend"], True)
+
+    def test_signal_params_follow_require_trend_setting(self):
+        import config
+        from unittest import mock
+        with mock.patch.object(config, "CRYPTO_REQUIRE_TREND", False):
+            self.assertIs(config.crypto_signal_params()["require_trend"], False)
+        with mock.patch.object(config, "CRYPTO_REQUIRE_TREND", True):
+            self.assertIs(config.crypto_signal_params()["require_trend"], True)
+
+
 if __name__ == "__main__":
     unittest.main()
