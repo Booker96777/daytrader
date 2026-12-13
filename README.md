@@ -320,6 +320,8 @@ Alpaca equity and the drift between them.
 | `VIRTUAL_BOOKS_FILE` | `virtual_books.json` | where the books are saved |
 | `EQUITY_HISTORY_FILE` | `virtual_books_history.json` next to the books file | where the equity curves and trade markers are saved |
 | `STOCK_ALLOCATION_PCT` / `CRYPTO_ALLOCATION_PCT` | 50 / 50 | percent of Alpaca equity at first start |
+| `BOOK_BASE_CAPITAL` | `50000` | fixed trading base per book (used when no STOCK/CRYPTO override is set and the account can fund at least 90% of both bases) |
+| `VIRTUAL_BOOKS_RESET_TOKEN` | unset | change it to rebuild both books once at their base with empty vaults (see Profit vaults) |
 | `STOCK_STARTING_EQUITY` / `CRYPTO_STARTING_EQUITY` | unset | dollar amounts; win over the percents |
 
 The allocation is read once, when the books are first created. To re-split,
@@ -359,3 +361,30 @@ Paper profits often don't survive real fills, fees and slippage, and most day tr
 money. Shorts can lose more than the entry price if a stop slips. Let it run on paper for
 weeks and judge it by the stats page, not by how smart the reasoning sounds. The pattern
 day trader rule is enforced under $25,000; check Alpaca's current rules before going live.
+
+
+## Profit vaults
+
+Each book trades a fixed base (`BOOK_BASE_CAPITAL`, default $50,000). Every
+closing fill realizes P&L against an average cost basis (net of the crypto
+taker fee). Realized profit that lifts the book above its base is swept into
+that book's **vault** on the close; unrealized gains are never swept. Vault
+money is never used for sizing, exposure, cash, or the daily-loss percent.
+Losses come out of trading money and the vault never refills it, so after a
+loss later profits rebuild the base first and only the excess is swept again.
+Every sweep is saved with the books (`ts`, `book`, `amount`, `symbol`,
+`fill_id`, `trade_pnl`, `vault_after`). `GET /api/state` shows
+`base_capital`, `trading_equity`, `vault_balance`, `total` and
+`recent_sweeps` per book, plus `books.combined`; `equity` stays the book total
+(trading + vault) so the Alpaca reconciliation still adds up.
+
+### One-time rebuild after an Alpaca paper reset
+
+Set `VIRTUAL_BOOKS_RESET_TOKEN` to a value the books file has not seen (for
+example `alpaca-reset-2026-12-13`). On the next refresh, once Alpaca reports at
+least 90% of the combined bases in equity, both books are rebuilt at their base
+with empty vaults; the old books, equity history and setup P&L files are kept
+as `*.pre-reset-<UTC stamp>.json` beside the originals. The token is stored in
+the books file, so restarts and redeploys with the same value never rebuild
+again. Until Alpaca can fund the books (reset not done, new keys not set) the
+rebuild waits and `books.reconciliation.reset_pending` says why.

@@ -39,9 +39,39 @@ Each book also keeps a persisted equity curve and one trade marker per fill
 (see equity_history.py) for the dashboard charts. That recorder only reads the
 figures computed here; it never changes cash, sizing, risk, or orders.
 
+Profit vaults (one per book):
+
+* Each book trades a fixed base (BOOK_BASE_CAPITAL, default 50000). Every
+  closing fill realizes P&L against an average cost basis kept here (net of
+  the crypto taker fee). When realized P&L lifts the book's realized trading
+  equity (base + realized - already swept) above the base, the excess is moved
+  out of trading cash into the book's vault and a sweep row is recorded
+  {ts, book, amount, symbol, fill_id, order_id, trade_pnl, vault_after}.
+* Unrealized gains are never swept. Losses come out of trading cash and the
+  vault never refills it, so after a loss later profits first rebuild the
+  base and only the part above it is swept again.
+* Sizing, exposure, cash and the daily-loss percent use trading money only
+  (scope_account). The view's "equity" is the book total (trading + vault)
+  so P&L and the Alpaca reconciliation still add up; "trading_equity" is the
+  money the engine may trade.
+
+One-time rebuild (after an Alpaca paper reset):
+
+* Set VIRTUAL_BOOKS_RESET_TOKEN to a new value. On the next refresh, when the
+  token differs from the one stored in the books file AND Alpaca answers with
+  equity of at least RESET_MIN_FUNDING (90%) of the combined bases, the books
+  are rebuilt at their base with empty vaults. The old books, equity history
+  and setup P&L files are archived next to the originals as
+  <name>.pre-reset-<UTC stamp>.json, the new token is stored, and a row is
+  added to state["resets"]. A normal restart keeps the same token and never
+  rebuilds. If the account cannot fund the books yet (reset not done, keys not
+  updated, Alpaca down) the rebuild waits and reconciliation.reset_pending
+  says why.
+
 Nothing here submits an order or changes a stop.
 """
 import json
+import math
 import os
 import threading
 import time
@@ -56,6 +86,12 @@ BOOKS = ("stocks", "crypto")
 LABELS = {"stocks": "Stocks", "crypto": "Crypto"}
 _FILL_POLL_SECONDS = 5.0
 _SEEN_LIMIT = 500
+_SWEEP_LIMIT = 500
+RECENT_SWEEPS = 10
+DEFAULT_BASE_CAPITAL = 50_000.0
+RESET_MIN_FUNDING = 0.9
+_LEGACY_KEYS = ("STOCK_STARTING_EQUITY", "CRYPTO_STARTING_EQUITY",
+                "STOCK_ALLOCATION_PCT", "CRYPTO_ALLOCATION_PCT")
 
 
 def _flag(value, default=True):
@@ -165,6 +201,137 @@ def starting_allocation(alpaca_equity, env=None):
     return max(stock_eq, 0.0), max(crypto_eq, 0.0)
 
 
+def base_capital(env=None):
+    """BOOK_BASE_CAPITAL per book (default 50000)."""
+    env = os.environ if env is None else env
+    value = _num(env.get("BOOK_BASE_CAPITAL"))
+    return DEFAULT_BASE_CAPITAL if value is None or value <= 0 else value
+
+
+def target_bases(env=None):
+    """(stock_base, crypto_base, fixed). fixed=False when bases follow equity (pct mode)."""
+    env = os.environ if env is None else env
+    if any(_num(env.get(k)) is not None for k in _LEGACY_KEYS):
+        stock_eq = _num(env.get("STOCK_STARTING_EQUITY"))
+        crypto_eq = _num(env.get("CRYPTO_STARTING_EQUITY"))
+        if stock_eq is not None and crypto_eq is not None:
+            return max(stock_eq, 0.0), max(crypto_eq, 0.0), True
+        return None, None, False
+    base = base_capital(env)
+    return base, base, True
+
+
+def book_bases(alpaca_equity, env=None):
+    """Starting base for each new book.
+
+    Explicit STOCK/CRYPTO_STARTING_EQUITY or *_ALLOCATION_PCT overrides win.
+    Otherwise each book gets BOOK_BASE_CAPITAL when the account can fund at
+    least RESET_MIN_FUNDING of both bases; when it cannot, the account is split
+    evenly so the books never claim much more money than really exists.
+    """
+    env = os.environ if env is None else env
+    if any(_num(env.get(k)) is not None for k in _LEGACY_KEYS):
+        return starting_allocation(alpaca_equity, env)
+    base = base_capital(env)
+    total = max(float(alpaca_equity or 0), 0.0)
+    if total >= RESET_MIN_FUNDING * 2 * base:
+        return base, base
+    return starting_allocation(total, env)
+
+
+def _iso(when):
+    if when is None:
+        when = datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _account_id(account):
+    account = account or {}
+    return str(account.get("account_number") or account.get("account_id") or "").strip() or None
+
+
+def _coin_fee_pct(book):
+    if book != "crypto":
+        return 0.0
+    try:
+        return max(float(config.CRYPTO_TAKER_FEE_PCT or 0) / 100.0, 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def apply_basis(basis, symbol, side, qty, price, fee, book):
+    """Update the book's average cost for one fill.
+
+    Returns the realized P&L (net of the sell fee) of the closed part, or None
+    when nothing closed or the close has no known basis. Crypto buys pay the
+    taker fee in coin, so the basis holds the coin received at the full USD
+    cost. Crypto never goes short: an oversized sell just closes the lot.
+    """
+    side = str(side).lower()
+    qty, price, fee = abs(float(qty)), float(price), float(fee or 0.0)
+    if qty <= 0 or price <= 0:
+        return None
+    buy = side == "buy"
+    if buy:
+        received = qty * (1.0 - _coin_fee_pct(book))
+        delta, unit = received, (qty * price / received if received > 0 else price)
+    else:
+        delta, unit = -qty, price
+    cur = basis.get(symbol)
+    held = float(cur["qty"]) if cur else 0.0
+    if abs(held) < 1e-12:
+        if side == "sell":
+            return None  # closing something opened before a basis was kept
+        basis[symbol] = {"qty": delta, "avg": unit}
+        return None
+    if held * delta > 0:
+        total = held + delta
+        cur["avg"] = (float(cur["avg"]) * abs(held) + unit * abs(delta)) / abs(total)
+        cur["qty"] = total
+        return None
+    closing = min(abs(delta), abs(held))
+    direction = 1.0 if held > 0 else -1.0
+    gross = (unit - float(cur["avg"])) * closing * direction
+    pnl = gross - (fee * closing / abs(delta) if delta else 0.0)
+    left = held + delta
+    if book == "crypto" and left * held < 0:
+        left = 0.0
+    if abs(left) <= max(1e-9, abs(held) * 1e-6):
+        basis.pop(symbol, None)
+    elif left * held > 0:
+        cur["qty"] = left
+    else:  # flipped through zero: the remainder opens the other way
+        basis[symbol] = {"qty": left, "avg": unit}
+    return pnl
+
+
+def _market_basis(positions):
+    """{symbol: {qty, avg}} priced at market (the split moment)."""
+    out = {}
+    for p in positions or []:
+        qty = _signed_qty(p)
+        if abs(qty) <= 0:
+            continue
+        value = abs(_signed_value(p))
+        avg = value / abs(qty) if value else float(p.get("avg_entry") or 0)
+        if avg > 0:
+            out[_pos_key(p)] = {"qty": qty, "avg": avg}
+    return out
+
+
+def _vault_fields(book, base):
+    book.setdefault("base_capital", base)
+    book.setdefault("vault", 0.0)
+    book.setdefault("swept_total", 0.0)
+    book.setdefault("realized_net", 0.0)
+    book.setdefault("sweeps", [])
+    book.setdefault("unknown_closes", 0)
+    if "day_start_trading_equity" not in book:
+        book["day_start_trading_equity"] = book.get("day_start_equity", base)
+
+
 def _basis_from_positions(positions):
     out = {}
     for p in positions or []:
@@ -217,6 +384,7 @@ class VirtualBooks:
         self._lock = threading.RLock()
         self.state = None
         self._last_poll = 0.0
+        self.reset_pending = None
         if history_path is None:
             history_path = equity_history.history_path_for(path, self.env)
         self.history = equity_history.EquityHistory(history_path)
@@ -235,6 +403,45 @@ class VirtualBooks:
             return
         if isinstance(payload, dict) and isinstance(payload.get("books"), dict):
             self.state = payload
+            self._migrate()
+
+    def _migrate(self):
+        """Give a pre-vault (version 1) file its vault fields. Never resets money."""
+        state = self.state
+        for name in BOOKS:
+            book = state["books"].get(name)
+            if not isinstance(book, dict):
+                continue
+            if "basis" not in book:
+                book["basis"] = {}
+                state["basis_pending"] = True
+            _vault_fields(book, float(book.get("starting_equity") or 0))
+        state.setdefault("resets", [])
+        state.setdefault("reset_token", None)
+        state.setdefault("account_id", None)
+
+    def _seed_legacy_basis(self, positions):
+        """Version 1 files kept no cost basis. Rebuild it once from Alpaca's
+        avg_entry, moved to the split price for positions carried over."""
+        with self._lock:
+            if self.state is None or not self.state.get("basis_pending"):
+                return
+            for name in BOOKS:
+                book = self.state["books"][name]
+                carry = book.get("carry") or {}
+                for p in positions or []:
+                    if book_for_position(p) != name:
+                        continue
+                    qty, key = _signed_qty(p), _pos_key(p)
+                    avg = float(p.get("avg_entry") or 0)
+                    if abs(qty) <= 0 or avg <= 0 or key in book["basis"]:
+                        continue
+                    c = carry.get(key)
+                    if c and float(c.get("qty") or 0):
+                        avg += float(c.get("unrealized") or 0) / float(c["qty"])
+                    book["basis"][key] = {"qty": qty, "avg": avg}
+            self.state["basis_pending"] = False
+            self.save()
 
     def save(self):
         if not self.path or self.state is None:
@@ -262,7 +469,7 @@ class VirtualBooks:
             if now.tzinfo is None:
                 now = now.replace(tzinfo=timezone.utc)
             alpaca_equity = float((account or {}).get("equity") or 0)
-            stock_start, crypto_start = starting_allocation(alpaca_equity, self.env)
+            stock_start, crypto_start = book_bases(alpaca_equity, self.env)
             starts = {"stocks": stock_start, "crypto": crypto_start}
             books = {}
             for name in BOOKS:
@@ -286,9 +493,14 @@ class VirtualBooks:
                     "day": _et_day(now),
                     "day_start_equity": start,
                     "day_start_realized": 0.0,
+                    "basis": _market_basis(mine),
                 }
+                _vault_fields(books[name], start)
             self.state = {
-                "version": 1,
+                "version": 2,
+                "reset_token": self._env_token() or None,
+                "account_id": _account_id(account),
+                "resets": [],
                 "initialized_at": now.isoformat(timespec="seconds"),
                 "alpaca_equity_at_start": alpaca_equity,
                 "allocation_gap": stock_start + crypto_start - alpaca_equity,
@@ -302,6 +514,98 @@ class VirtualBooks:
                     self._record_anchor(name, books[name], positions, now)
                 except Exception:
                     pass  # the chart must never block the books
+            return True
+
+    # ---- one-time rebuild ---------------------------------------------
+    def _env_token(self):
+        return str(self.env.get("VIRTUAL_BOOKS_RESET_TOKEN") or "").strip()
+
+    def _archive_path(self, path, stamp):
+        root, ext = os.path.splitext(path)
+        return root + ".pre-reset-" + stamp + (ext or ".json")
+
+    def _reset_setup_pnl(self, stamp, held):
+        """Archive the per-setup P&L file and start it fresh. Patched in tests."""
+        import setup_pnl
+        return setup_pnl.reset_ledger(stamp, keep=held)
+
+    def maybe_reset(self, account, positions, now=None):
+        """Rebuild both books once when VIRTUAL_BOOKS_RESET_TOKEN changes.
+
+        Returns True only on the refresh that rebuilt. Waits (reset_pending)
+        while Alpaca cannot fund the books, so a token set too early, rotated
+        keys, or an Alpaca outage never burns the token on the old account.
+        """
+        token = self._env_token()
+        if not token:
+            self.reset_pending = None
+            return False
+        with self._lock:
+            if self.state is None or token == self.state.get("reset_token"):
+                self.reset_pending = None
+                return False
+            now = now or datetime.now(timezone.utc)
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=timezone.utc)
+            equity = float((account or {}).get("equity") or 0)
+            stock_base, crypto_base, fixed = target_bases(self.env)
+            need = (stock_base + crypto_base) * RESET_MIN_FUNDING if fixed else 0.0
+            if equity <= 0 or equity < need:
+                self.reset_pending = {
+                    "token": token, "alpaca_equity": equity, "needed": round(need, 2),
+                    "reason": ("Alpaca did not report equity" if equity <= 0 else
+                               "Alpaca equity %.2f USD is below the %.2f USD needed to fund "
+                               "both books; waiting for the account reset" % (equity, need)),
+                }
+                return False
+            stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            old = self.state
+            archived = {}
+            if self.path:
+                try:
+                    target = self._archive_path(self.path, stamp)
+                    with open(target, "w") as handle:
+                        json.dump(old, handle)
+                    archived["books"] = target
+                except OSError:
+                    pass
+            try:
+                archived["equity_history"] = self.history.reset(stamp, now)
+            except Exception:
+                pass
+            held = set()
+            for p in positions or []:
+                if abs(_signed_qty(p)) > 0:
+                    klass = "crypto" if book_for_position(p) == "crypto" else "stock"
+                    held.add(klass + ":" + _pos_key(p))
+            try:
+                archived["setup_pnl"] = self._reset_setup_pnl(stamp, held)
+            except Exception:
+                pass
+            previous = {
+                name: {"base_capital": float(b.get("base_capital") or b.get("starting_equity") or 0),
+                       "cash": float(b.get("cash") or 0), "vault": float(b.get("vault") or 0)}
+                for name, b in (old.get("books") or {}).items()}
+            self.state = None
+            self.initialize(account, positions, now)
+            self.state["resets"] = list(old.get("resets") or [])[-19:] + [{
+                "ts": _iso(now), "token": token, "alpaca_equity": equity,
+                "account_id": _account_id(account),
+                "previous_account_id": old.get("account_id"),
+                "previous_initialized_at": old.get("initialized_at"),
+                "previous_books": previous, "archived": archived,
+                "open_positions_carried": len(held),
+            }]
+            self.save()
+            self.reset_pending = None
+            self._last_poll = 0.0
+            try:
+                from agent import log
+                log("books_reset", token=token, alpaca_equity=round(equity, 2),
+                    stocks=self.state["books"]["stocks"]["starting_equity"],
+                    crypto=self.state["books"]["crypto"]["starting_equity"])
+            except Exception:
+                pass
             return True
 
     def _record_anchor(self, name, book, positions, now):
@@ -340,6 +644,17 @@ class VirtualBooks:
             book["cash"] = float(book["cash"]) + (-notional if side == "buy" else notional) - fee
             book["fees"] = float(book.get("fees") or 0) + fee
             book["fills"] = int(book.get("fills") or 0) + 1
+            symbol = (config.normalize_crypto_symbol(fill.get("symbol")) if name == "crypto"
+                      else str(fill.get("symbol") or "").upper())
+            _vault_fields(book, float(book.get("starting_equity") or 0))
+            basis = book.setdefault("basis", {})
+            known = symbol in basis
+            pnl = apply_basis(basis, symbol, side, qty, price, fee, name)
+            if pnl is None and side == "sell" and not known:
+                book["unknown_closes"] = int(book.get("unknown_closes") or 0) + 1
+            if pnl is not None:
+                book["realized_net"] = float(book["realized_net"]) + pnl
+                self._sweep(name, book, symbol, pnl, fill, when)
             if fid:
                 self.state["seen"].append(fid)
                 self.state["seen"] = self.state["seen"][-_SEEN_LIMIT:]
@@ -349,6 +664,25 @@ class VirtualBooks:
             except Exception:
                 pass  # the chart must never block the books
             return True
+
+    def _sweep(self, name, book, symbol, pnl, fill, when):
+        """Move realized profit above the base into the vault. Returns the row or None."""
+        excess = float(book["realized_net"]) - float(book["swept_total"])
+        amount = math.floor(excess * 100 + 1e-6) / 100.0
+        if amount < 0.01:
+            return None
+        book["cash"] = float(book["cash"]) - amount
+        book["vault"] = round(float(book["vault"]) + amount, 2)
+        book["swept_total"] = round(float(book["swept_total"]) + amount, 2)
+        base = float(book["base_capital"])
+        row = {"ts": _iso(when), "book": name, "amount": round(amount, 2), "symbol": symbol,
+               "fill_id": str(fill.get("id") or "") or None, "order_id": fill.get("order_id"),
+               "side": str(fill.get("side") or "").lower(), "trade_pnl": round(pnl, 2),
+               "vault_after": book["vault"],
+               "realized_trading_equity": round(base + float(book["realized_net"]) - book["swept_total"], 2)}
+        book["sweeps"].append(row)
+        book["sweeps"] = book["sweeps"][-_SWEEP_LIMIT:]
+        return row
 
     def _record_marker(self, name, fid, fill, side, qty, price, fee, when):
         now = datetime.now(timezone.utc)
@@ -415,24 +749,43 @@ class VirtualBooks:
                 if cqty and qty * cqty > 0:
                     u -= float(c.get("unrealized") or 0) * min(1.0, abs(qty) / abs(cqty))
             unrealized += u
-        cash = float(book["cash"])
-        equity = cash + deployed
         start = float(book["starting_equity"])
+        _vault_fields(book, start)
+        cash = float(book["cash"])
+        trading_equity = cash + deployed
+        vault = float(book.get("vault") or 0)
+        equity = trading_equity + vault
+        base = float(book.get("base_capital") or start)
         total = equity - start
         realized = total - unrealized
         today = _et_day(now)
         if book.get("day") != today:
             book["day"] = today
             book["day_start_equity"] = equity
+            book["day_start_trading_equity"] = trading_equity
             book["day_start_realized"] = realized
             changed = True
         day_start = float(book.get("day_start_equity") or start)
+        trading_day_start = float(book.get("day_start_trading_equity") or day_start)
         day_pnl = equity - day_start
+        sweeps = book.get("sweeps") or []
         view = {
             "name": name,
             "label": LABELS[name],
             "starting_equity": start,
+            "base_capital": base,
             "equity": equity,
+            "total": equity,
+            "trading_equity": trading_equity,
+            "trading_cash": cash,
+            "vault_balance": vault,
+            "swept_total": float(book.get("swept_total") or 0),
+            "sweep_count": len(sweeps),
+            "recent_sweeps": list(reversed(sweeps[-RECENT_SWEEPS:])),
+            "realized_trading_equity": base + float(book.get("realized_net") or 0)
+                                       - float(book.get("swept_total") or 0),
+            "trading_day_start_equity": trading_day_start,
+            "trading_day_pnl_pct": (day_pnl / trading_day_start * 100) if trading_day_start else 0.0,
             "cash": cash,
             "deployed": deployed,
             "gross_exposure": gross,
@@ -470,7 +823,20 @@ class VirtualBooks:
             combined = out["stocks"]["equity"] + out["crypto"]["equity"]
             alpaca = float(account.get("equity") or 0) if account else None
             gap = float(self.state.get("allocation_gap") or 0)
+            out["combined"] = {
+                key: out["stocks"][key] + out["crypto"][key]
+                for key in ("base_capital", "trading_equity", "vault_balance", "total",
+                            "cash", "deployed", "total_pnl", "day_pnl", "swept_total")}
+            current_id = _account_id(account)
+            stored_id = self.state.get("account_id")
+            resets = self.state.get("resets") or []
             out["reconciliation"] = {
+                "combined_trading_equity": out["combined"]["trading_equity"],
+                "combined_vault": out["combined"]["vault_balance"],
+                "account_id": current_id,
+                "account_changed": bool(current_id and stored_id and current_id != stored_id),
+                "reset_pending": self.reset_pending,
+                "last_reset": resets[-1] if resets else None,
                 "combined_virtual_equity": combined,
                 "alpaca_equity": alpaca,
                 "drift": None if alpaca is None else combined - alpaca,
@@ -496,11 +862,12 @@ class VirtualBooks:
                     hist.seed_basis(name, _basis_from_positions(held))
                 pending = hist.has_pending(name)
                 if pending:
-                    hist.resolve_pending(name, view["equity"], now)
-                hist.snapshot(name, equity=view["equity"], cash=view["cash"],
+                    hist.resolve_pending(name, view["trading_equity"], now)
+                hist.snapshot(name, equity=view["trading_equity"], cash=view["cash"],
                               deployed=view["deployed"], day_pnl=view["day_pnl"],
                               total_pnl=view["total_pnl"], now=now,
-                              force=pending or not hist.has_points(name))
+                              force=pending or not hist.has_points(name),
+                              vault=view["vault_balance"])
         except Exception:
             pass  # the chart must never block the books
 
@@ -509,7 +876,8 @@ class VirtualBooks:
         with self._lock:
             baseline = None
             if self.state is not None and name in self.state["books"]:
-                baseline = float(self.state["books"][name].get("starting_equity") or 0)
+                book = self.state["books"][name]
+                baseline = float(book.get("base_capital") or book.get("starting_equity") or 0)
         return self.history.chart(name, baseline)
 
     def refresh(self, broker, account=None, positions=None, now=None):
@@ -518,8 +886,11 @@ class VirtualBooks:
             account = broker.account() or {}
         if positions is None:
             positions = broker.positions() or []
+        if self.state is not None:
+            self.maybe_reset(account, positions, now)
         if self.state is None:
             self.initialize(account, positions, now)
+        self._seed_legacy_basis(positions)
         self.sync_fills(broker)
         return self.views(positions, account, now)
 
@@ -541,10 +912,12 @@ class VirtualBooks:
         scoped["alpaca_buying_power"] = float(account.get("buying_power") or 0)
         scoped["alpaca_day_pnl"] = float(account.get("day_pnl") or 0)
         scoped["book"] = name
-        scoped["equity"] = view["equity"]
-        scoped["start_of_day_equity"] = view["day_start_equity"]
+        # Trading money only: the vault never sizes a trade or sets a limit.
+        scoped["equity"] = view["trading_equity"]
+        scoped["vault_balance"] = view["vault_balance"]
+        scoped["start_of_day_equity"] = view["trading_day_start_equity"]
         scoped["day_pnl"] = view["day_pnl"]
-        scoped["day_pnl_pct"] = view["day_pnl_pct"]
+        scoped["day_pnl_pct"] = view["trading_day_pnl_pct"]
         book_cash = max(view["cash"], 0.0)
         scoped["cash"] = min(float(account.get("cash") or 0), book_cash)
         if name == "crypto":
@@ -556,7 +929,7 @@ class VirtualBooks:
                 scoped["non_marginable_buying_power"] = scoped["cash"]
         else:
             # Margin buying power scales with the book's share of the account.
-            share = max(view["equity"], 0.0) / real_equity if real_equity > 0 else 0.0
+            share = max(view["trading_equity"], 0.0) / real_equity if real_equity > 0 else 0.0
             share = min(share, 1.0)
             for key in ("buying_power", "daytrading_buying_power"):
                 real = float(account.get(key) or 0)

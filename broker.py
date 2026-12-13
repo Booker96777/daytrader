@@ -322,7 +322,9 @@ class Broker:
                "pattern_day_trader": bool(getattr(a, "pattern_day_trader", False)),
                "daytrade_count": int(getattr(a, "daytrade_count", 0) or 0),
                "trading_blocked": bool(getattr(a, "trading_blocked", False)),
-               "account_blocked": bool(getattr(a, "account_blocked", False))}
+               "account_blocked": bool(getattr(a, "account_blocked", False)),
+               "account_number": str(getattr(a, "account_number", "") or ""),
+               "account_id": str(getattr(a, "id", "") or "")}
         # Crypto cannot use margin. This is the USD figure Alpaca will actually
         # check, and it is often below equity buying power.
         raw_cash = getattr(a, "non_marginable_buying_power", None)

@@ -135,6 +135,7 @@ class EquityHistory:
         self.books = {name: _blank_book() for name in BOOKS}
         self._dirty = False
         self._last_save = 0.0
+        self.meta = {}
         self.load()
 
     # ---- persistence --------------------------------------------------
@@ -150,6 +151,7 @@ class EquityHistory:
         if not isinstance(stored, dict):
             return
         with self._lock:
+            self.meta = dict(payload.get("meta") or {})
             for name in BOOKS:
                 raw = stored.get(name)
                 if not isinstance(raw, dict):
@@ -171,7 +173,7 @@ class EquityHistory:
             if directory:
                 os.makedirs(directory, exist_ok=True)
             with open(tmp, "w") as handle:
-                json.dump({"version": 1, "books": self.books}, handle, separators=(",", ":"))
+                json.dump({"version": 1, "meta": self.meta, "books": self.books}, handle, separators=(",", ":"))
             os.replace(tmp, self.path)
             self._dirty = False
             self._last_save = _now_ts()
@@ -185,17 +187,41 @@ class EquityHistory:
         if force or _now_ts() - self._last_save >= SAVE_EVERY_SECONDS:
             self.save()
 
+    def reset(self, stamp, now=None):
+        """Archive the current file as <name>.pre-reset-<stamp>.json and start empty.
+
+        Returns the archive path (None when there was no file). The new file
+        carries meta.reset_at so the chart shows where it restarted.
+        """
+        with self._lock:
+            archived = None
+            if self.path and os.path.exists(self.path):
+                root, ext = os.path.splitext(self.path)
+                archived = root + ".pre-reset-" + stamp + (ext or ".json")
+                os.replace(self.path, archived)
+            self.books = {name: _blank_book() for name in BOOKS}
+            self.meta = {"reset_at": iso(now or datetime.now(timezone.utc)), "archived": archived}
+            self._touch(True)
+            return archived
+
     # ---- snapshots ----------------------------------------------------
     def has_points(self, book):
         return bool(self.books[book]["points"])
 
-    def snapshot(self, book, *, equity, cash, deployed, day_pnl, total_pnl, now, force=False):
-        """Record one point if the throttle allows it (or force). Returns True if written."""
+    def snapshot(self, book, *, equity, cash, deployed, day_pnl, total_pnl, now, force=False, vault=None):
+        """Record one point if the throttle allows it (or force). Returns True if written.
+
+        equity is the book's trading equity. vault, when given, adds the profit
+        vault and total (trading + vault) to the point.
+        """
         with self._lock:
             data = self.books[book]
             points = data["points"]
             point = {"ts": iso(now), "equity": _r2(equity), "cash": _r2(cash),
                      "deployed": _r2(deployed), "day_pnl": _r2(day_pnl), "total_pnl": _r2(total_pnl)}
+            if vault is not None:
+                point["vault"] = _r2(vault)
+                point["total"] = _r2(float(equity) + float(vault))
             if points and not force:
                 last = points[-1]
                 elapsed = now.timestamp() - _epoch(last["ts"])
@@ -340,6 +366,7 @@ class EquityHistory:
                 "marker_count": len(markers),
                 "first_ts": data["points"][0]["ts"] if data["points"] else None,
                 "last_ts": data["points"][-1]["ts"] if data["points"] else None,
+                "reset_at": self.meta.get("reset_at"),
             }
 
 
