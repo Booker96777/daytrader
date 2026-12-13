@@ -20,6 +20,7 @@ market.py       equity VWAP, opening range, and the per-symbol snapshot
 clocks.py       time comparisons that never mix a clock time with a string
 setup_pnl.py    closed trades by setup, persisted across restarts
 virtual_books.py  separate Stocks and Crypto paper balances on one Alpaca account
+equity_history.py persisted per-book equity curve and trade markers for the live charts
 stats.py        turns filled orders into long and short round trips, win rate, P&L
 static/         the dashboard page
 config.py       every setting, read from environment variables / .env
@@ -317,6 +318,7 @@ Alpaca equity and the drift between them.
 | --- | --- | --- |
 | `VIRTUAL_BOOKS_ENABLED` | on | `0` goes back to whole-account sizing |
 | `VIRTUAL_BOOKS_FILE` | `virtual_books.json` | where the books are saved |
+| `EQUITY_HISTORY_FILE` | `virtual_books_history.json` next to the books file | where the equity curves and trade markers are saved |
 | `STOCK_ALLOCATION_PCT` / `CRYPTO_ALLOCATION_PCT` | 50 / 50 | percent of Alpaca equity at first start |
 | `STOCK_STARTING_EQUITY` / `CRYPTO_STARTING_EQUITY` | unset | dollar amounts; win over the percents |
 
@@ -325,6 +327,31 @@ delete the books file (or point `VIRTUAL_BOOKS_FILE` at a new path) and
 restart. On Railway, put the file on a volume (for example
 `VIRTUAL_BOOKS_FILE=/data/virtual_books.json`) or a redeploy starts a fresh
 split from the current equity.
+
+### Live equity charts
+
+Under the two paper balance cards the dashboard draws a live **Stocks Equity**
+and **Crypto Equity** chart side by side (stacked on a phone). Each book keeps
+its own persisted curve:
+
+* a starting point when the books are created (or on the first sync after this
+  feature is deployed), then a point at most every 5 seconds, and only if a
+  minute passed or equity moved by $0.50 or more; every fill forces a point;
+* one trade marker per Alpaca fill (entry or exit) with symbol, side, qty,
+  price, realized P&L (exits, net of the crypto taker fee), reason, setup, and
+  the book's equity, drawn on the curve and shown in a hover tooltip (ET);
+* the curve is green above the period baseline and red below it, with a dashed
+  baseline; the `1H` / `1D` / `7D` / `ALL` buttons pick the period, and the
+  choice survives the 10-second refresh and page reloads.
+
+The history is written next to `VIRTUAL_BOOKS_FILE`
+(`virtual_books_history.json`), so with `VIRTUAL_BOOKS_FILE=/data/virtual_books.json`
+on Railway it persists on the same volume with no new variable. Old points are
+thinned (full resolution for 24 hours, then 5-minute and 30-minute buckets, hard
+cap 3000 points per book, 1000 markers) so the file and the API payload stay
+small. `GET /api/state` adds `books.stocks.chart` and `books.crypto.chart`
+(`points`, `markers`, `baseline`, counts); every existing field is unchanged.
+Recording is read-only: it never changes cash, sizing, risk, stops, or orders.
 
 ## Honest notes
 
