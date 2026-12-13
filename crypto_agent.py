@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 import config
 import crypto_market
+import virtual_books
 from clocks import as_datetime
 from config import is_crypto_position, normalize_crypto_symbol
 from crypto_risk import CryptoRisk, cash_known, crypto_qty_for, quantize_qty, spendable_usd
@@ -61,8 +62,11 @@ def insufficient_usd(exc):
 
 
 class CryptoTrader:
-    def __init__(self, broker, risk=None):
+    def __init__(self, broker, risk=None, books=None):
         self.broker = broker
+        # Crypto virtual paper book. None (test doubles, or VIRTUAL_BOOKS_ENABLED=0)
+        # keeps the old whole-account sizing.
+        self.books = books if books is not None else virtual_books.books_for(broker)
         path = None if risk is not None else config.CRYPTO_STATE_FILE
         self.risk = risk if risk is not None else CryptoRisk(state_path=path)
         self.paused = bool(self.risk.paused)
@@ -96,9 +100,14 @@ class CryptoTrader:
         self.paused = bool(self.paused or self.risk.paused)
         account = self.broker.account() or {}
         equity = float(account.get("equity") or 0)
-        halted, pnl, pct = self.risk.check_daily_loss(positions, equity, all_positions)
+        # Sizing, caps, cash, and the loss limit use the Crypto book's own money.
+        # The fee-inclusive attribution still reads the real account equity.
+        scoped = self._scoped_account(account, all_positions, now)
+        basis = scoped.get("start_of_day_equity") if scoped.get("book") == "crypto" else None
+        halted, pnl, pct = self.risk.check_daily_loss(
+            positions, equity, all_positions, basis_equity=basis)
         self.day_pnl, self.day_pnl_pct = pnl, pct
-        self._log_account(now, account, all_positions)
+        self._log_account(now, account, all_positions, scoped)
         if halted:
             log("crypto_halt", why=halted, day_pnl=round(pnl, 2),
                 equity=round(equity, 2),
@@ -126,13 +135,25 @@ class CryptoTrader:
         elif not rows and not positions:
             note = "no crypto data this cycle"
         else:
-            opened, note = self._enter(rows, positions, account, now)
+            opened, note = self._enter(rows, positions, scoped, now)
             positions = _crypto_positions(self.broker.positions())
         self._sync_protection(positions, quotes)
         self._remember(now, len(crypto_market.rank_signals(rows)), opened, exits, note)
         self.risk.save()
 
-    def _log_account(self, now, account, positions):
+    def _scoped_account(self, account, positions, now=None):
+        books = getattr(self, "books", None)
+        if books is None:
+            return account
+        try:
+            books.refresh(self.broker, account=account, positions=positions, now=now)
+            return books.scope_account("crypto", account, positions, now)
+        except Exception as exc:
+            from agent import log
+            log("crypto_error", error=f"crypto book unavailable, using the whole account: {exc}")
+            return account
+
+    def _log_account(self, now, account, positions, scoped=None):
         """Equity, cash, and P&L. Every few minutes, and when cash moves.
 
         Mark-to-market ticks every cycle. Logging those would bury the file.
@@ -166,6 +187,10 @@ class CryptoTrader:
         raw_cash = account.get("non_marginable_buying_power")
         if raw_cash is not None and raw_cash != "":
             snap["non_marginable_buying_power"] = money(raw_cash)
+        if scoped is not None and scoped.get("book") == "crypto":
+            snap["book_equity"] = money(scoped.get("equity"))
+            snap["book_cash"] = money(scoped.get("cash"))
+            snap["book_day_pnl"] = money(scoped.get("day_pnl"))
         try:
             interval = int(config.CRYPTO_ACCOUNT_LOG_MINUTES)
         except (TypeError, ValueError):

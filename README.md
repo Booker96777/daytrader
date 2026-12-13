@@ -19,6 +19,7 @@ broker.py       Alpaca market data, account, equity orders, and crypto orders
 market.py       equity VWAP, opening range, and the per-symbol snapshot
 clocks.py       time comparisons that never mix a clock time with a string
 setup_pnl.py    closed trades by setup, persisted across restarts
+virtual_books.py  separate Stocks and Crypto paper balances on one Alpaca account
 stats.py        turns filled orders into long and short round trips, win rate, P&L
 static/         the dashboard page
 config.py       every setting, read from environment variables / .env
@@ -280,6 +281,50 @@ while any trade has closed, the process also logs `setup_pnl_summary`.
 
 The dashboard panel **Per-setup P&L** and `GET /api/state` (`setup_pnl`) show
 the same breakdown. Both use the dashboard password.
+
+## Stocks and Crypto paper balances (virtual books)
+
+One Alpaca paper account is split into two virtual sub-balances, **Stocks**
+and **Crypto**, shown side by side at the top of the dashboard. Each book has
+its own equity, cash, deployed value, day P&L, total P&L, and realized and
+unrealized P&L. The strategies are unchanged. What changes is what each engine
+sizes against:
+
+* Stock sizing, the per-position and gross caps, open-position count, the
+  stop-risk check, and the daily loss halt use the **Stocks** book's equity,
+  cash, and day P&L. Margin buying power is scaled to the book's share of the
+  account and never exceeds Alpaca's real figure. PDT still uses the real
+  account equity.
+* Crypto sizing, USD cash, the per-pair and gross caps, and the percent daily
+  loss halt use the **Crypto** book. The fee-inclusive crypto P&L attribution
+  still reads the real account equity.
+* A stock loss no longer halts crypto, and a crypto loss no longer halts stocks.
+
+How the books are kept: on first start each book gets its allocation (50/50 of
+Alpaca equity by default). Positions that were already open stay with their
+asset class, so the book's cash starts at allocation minus their market value.
+After that, every real Alpaca fill (FILL account activities) moves only its own
+book's cash, which captures every kind of exit: model closes, stops, targets,
+trails, broker-side bracket stops, end-of-day and halt flattens, and manual
+closes in Alpaca. Crypto sells also pay the configured taker fee estimate.
+Equity is cash plus open market value; realized P&L is total P&L minus
+unrealized. Each book re-anchors its day P&L at the ET date change.
+The dashboard and `GET /api/state` (`books.stocks`, `books.crypto`,
+`books.reconciliation`) also show the combined virtual equity next to the real
+Alpaca equity and the drift between them.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `VIRTUAL_BOOKS_ENABLED` | on | `0` goes back to whole-account sizing |
+| `VIRTUAL_BOOKS_FILE` | `virtual_books.json` | where the books are saved |
+| `STOCK_ALLOCATION_PCT` / `CRYPTO_ALLOCATION_PCT` | 50 / 50 | percent of Alpaca equity at first start |
+| `STOCK_STARTING_EQUITY` / `CRYPTO_STARTING_EQUITY` | unset | dollar amounts; win over the percents |
+
+The allocation is read once, when the books are first created. To re-split,
+delete the books file (or point `VIRTUAL_BOOKS_FILE` at a new path) and
+restart. On Railway, put the file on a volume (for example
+`VIRTUAL_BOOKS_FILE=/data/virtual_books.json`) or a redeploy starts a fresh
+split from the current equity.
 
 ## Honest notes
 
