@@ -73,6 +73,11 @@
   .bookpos { margin-top: 12px; }
   .recon { margin-top: 10px; color: var(--dim); font: 12px var(--mono); }
   .recon .warn { color: var(--amber); }
+  .vaultrow { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; margin: -4px 0 10px; }
+  .vaultrow .vault { font: 600 18px var(--mono); color: var(--green); }
+  .sweeps { margin-top: 10px; font: 11px var(--mono); color: var(--dim); }
+  .sweeps .sw { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; padding: 3px 0; border-top: 1px solid var(--line); }
+  .sweeps .sw .amt { color: var(--green); }
   .charts { margin-top: 12px; }
   .chartcard .eqhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 8px; }
   .chartcard .eqnow { font: 600 20px var(--mono); }
@@ -289,6 +294,9 @@ function renderBook(name, b) {
     return;
   }
   const status = String(b.status || "—").toUpperCase();
+  const hasVault = b.vault_balance !== undefined && b.vault_balance !== null;
+  const trading = hasVault ? Number(b.trading_equity) : Number(b.equity);
+  const vault = hasVault ? Number(b.vault_balance) : 0;
   const items = [
     ["Cash", usd(b.cash), b.cash < 0 ? "down" : ""],
     ["Deployed", usd(b.deployed), ""],
@@ -297,7 +305,8 @@ function renderBook(name, b) {
     ["Unrealized", usd(b.unrealized_pnl, true), cls(b.unrealized_pnl)],
     ["Realized", usd(b.realized_pnl, true), cls(b.realized_pnl)],
     ["Realized today", usd(b.day_realized_pnl, true), cls(b.day_realized_pnl)],
-    ["Started with", usd(b.starting_equity), ""],
+    ["Base capital", usd(b.base_capital != null ? b.base_capital : b.starting_equity), ""],
+    ["Total (trading + vault)", usd(b.total != null ? b.total : b.equity), ""],
     ["Open", String(b.open_positions || 0), ""],
   ];
   const pos = b.positions || [];
@@ -316,10 +325,18 @@ function renderBook(name, b) {
   }
   const note = b.halted_reason ? '<div class="limits c-red">' + esc(b.halted_reason) + "</div>" : "";
   const over = b.over_allocated ? '<div class="limits c-amber">Positions open at the split were worth more than this book\'s allocation, so cash started below zero. New entries wait until cash is positive.</div>' : "";
+  const sweeps = (b.recent_sweeps || []).slice(0, 5);
+  const sweepHtml = '<div class="sweeps"><div class="k">Recent vault sweeps' + (b.sweep_count ? " (" + b.sweep_count + " total)" : "") + "</div>" +
+    (sweeps.length ? sweeps.map(w => {
+      const t = Date.parse(w.ts);
+      return '<div class="sw"><span>' + (isFinite(t) ? esc(etDayTime(t)) + " ET" : "—") + " · " + esc(w.symbol || "") + '</span><span class="amt">+' + usd(Number(w.amount || 0)) +
+        "</span><span>vault " + usd(Number(w.vault_after || 0)) + "</span></div>";
+    }).join("") : '<div class="empty">No sweeps yet. Realized profit above the base lands here.</div>') + "</div>";
   box.innerHTML = '<h2><span>' + title + '</span><span class="pill ' + bookStatusClass(b.status) + '">' + esc(status) + "</span></h2>" +
-    '<div class="k">Equity</div><div class="big">' + usd(b.equity) + "</div>" +
+    '<div class="k">Trading equity</div><div class="big">' + usd(trading) + "</div>" +
+    '<div class="vaultrow"><span class="k">Profit vault</span><span class="vault">' + usd(vault) + '</span><span class="k">not traded</span></div>' +
     '<div class="grid">' + items.map(([k, v, c]) => '<div><div class="k">' + k + '</div><div class="v ' + c + '">' + v + "</div></div>").join("") + "</div>" +
-    note + over + '<div class="bookpos">' + table + "</div>";
+    note + over + sweepHtml + '<div class="bookpos">' + table + "</div>";
 }
 function renderBooks(books) {
   const recon = $("bookRecon");
@@ -334,10 +351,13 @@ function renderBooks(books) {
   if (r.alpaca_equity == null) { recon.textContent = ""; return; }
   const drift = Number(r.unexplained_drift != null ? r.unexplained_drift : r.drift || 0);
   const warn = Math.abs(drift) >= Math.max(5, Math.abs(r.alpaca_equity) * 0.001);
-  recon.innerHTML = "Stocks " + usd(books.stocks.equity) + " + Crypto " + usd(books.crypto.equity) + " = " + usd(r.combined_virtual_equity) +
+  const pend = r.reset_pending ? ' · <span class="warn">book rebuild waiting: ' + esc(r.reset_pending.reason || "") + "</span>" : "";
+  const moved = r.account_changed ? ' · <span class="warn">Alpaca account changed; set VIRTUAL_BOOKS_RESET_TOKEN to rebuild the books</span>' : "";
+  const vaults = r.combined_vault != null ? " (trading " + usd(r.combined_trading_equity) + " + vaults " + usd(r.combined_vault) + ")" : "";
+  recon.innerHTML = "Stocks " + usd(books.stocks.equity) + " + Crypto " + usd(books.crypto.equity) + " = " + usd(r.combined_virtual_equity) + vaults +
     " · Alpaca " + usd(r.alpaca_equity) + ' · <span class="' + (warn ? "warn" : "") + '">drift ' + usd(drift, true) + "</span>" +
     (Math.abs(r.allocation_gap || 0) >= 0.01 ? " · allocation gap " + usd(r.allocation_gap, true) : "") +
-    (r.initialized_at ? " · split since " + esc(String(r.initialized_at).slice(0, 16).replace("T", " ")) + " UTC" : "");
+    (r.initialized_at ? " · split since " + esc(etDayTime(Date.parse(r.initialized_at))) + " ET" : "") + pend + moved;
 }
 
 // ---- live equity charts (inline SVG, no external scripts) ----
@@ -362,7 +382,7 @@ const etFull = ms => etFmt(ms, {month: "short", day: "numeric", hour: "numeric",
 function eqModel(range, chart, nowMs) {
   const pts = ((chart && chart.points) || []).map(p => ({
     t: Date.parse(p.ts), eq: Number(p.equity), cash: Number(p.cash), dep: Number(p.deployed),
-    day: Number(p.day_pnl), tot: Number(p.total_pnl)
+    day: Number(p.day_pnl), tot: Number(p.total_pnl), vault: p.vault == null ? NaN : Number(p.vault)
   })).filter(p => isFinite(p.t) && isFinite(p.eq)).sort((a, b) => a.t - b.t);
   if (!pts.length) return null;
   const marks = ((chart && chart.markers) || []).map(m => Object.assign({}, m, {t: Date.parse(m.ts), eq: Number(m.equity)}))
@@ -493,6 +513,7 @@ function eqTipHtml(g, hit) {
   const p = hit.p.p;
   let t = esc(etFull(p.t)) + "<br>Equity " + usd(p.eq) + ' (<span class="' + cls(p.eq - base) + '">' + usd(p.eq - base, true) + "</span> vs range start)";
   if (isFinite(p.day) && !p.synthetic) t += "<br>Day P&amp;L " + usd(p.day, true) + " · Total " + usd(p.tot, true);
+  if (isFinite(p.vault) && !p.synthetic) t += "<br>Vault " + usd(p.vault) + " · Trading + vault " + usd(p.eq + p.vault);
   return t;
 }
 function eqHover(name, clientX, clientY) {

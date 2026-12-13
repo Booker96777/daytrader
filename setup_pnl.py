@@ -441,6 +441,28 @@ def configure_ledger(path):
         return _LEDGER
 
 
+def reset_ledger(stamp, keep=None):
+    """Archive the setup P&L file as <name>.pre-reset-<stamp>.json and start fresh.
+
+    Closed trades start over. Open lots whose "asset_class:SYMBOL" key is in
+    keep (positions still held) stay so their close keeps its setup name.
+    Returns the archive path, or None when there was no file.
+    """
+    ledger = get_ledger()
+    keep = set(keep or ())
+    with ledger._lock:
+        archived = None
+        if ledger.path and os.path.exists(ledger.path):
+            root, ext = os.path.splitext(ledger.path)
+            archived = root + ".pre-reset-" + stamp + (ext or ".json")
+            os.replace(ledger.path, archived)
+        ledger.opens = {k: v for k, v in ledger.opens.items() if k in keep}
+        ledger.trades = []
+        ledger.last_summary = None
+        ledger.save()
+    return archived
+
+
 def public_summary():
     try:
         return get_ledger().summary()
