@@ -505,6 +505,35 @@ class Broker:
                  "price": float(o.filled_avg_price), "time": o.filled_at}
                 for o in orders if o.filled_at and o.filled_avg_price and float(o.filled_qty) > 0]
 
+    def fill_activities(self, after=None, page_token=None, page_size=100):
+        """Every real fill (partial fills too) from Alpaca's FILL account activities.
+
+        Oldest first. page_token is the id of the last fill already seen, so a
+        caller can resume exactly where it stopped. Used by virtual_books to
+        keep the Stocks and Crypto paper balances.
+        """
+        params = {"direction": "asc", "page_size": page_size}
+        if page_token:
+            params["page_token"] = page_token
+        elif after:
+            params["after"] = after.isoformat() if hasattr(after, "isoformat") else str(after)
+        raw = self.trading.get("/account/activities/FILL", params) or []
+        out = []
+        for a in raw:
+            if not isinstance(a, dict):
+                continue
+            out.append({
+                "id": a.get("id"),
+                "symbol": a.get("symbol"),
+                "side": str(a.get("side") or "").lower(),
+                "qty": float(a.get("qty") or 0),
+                "price": float(a.get("price") or 0),
+                "time": a.get("transaction_time"),
+                "order_id": a.get("order_id"),
+                "type": a.get("type"),
+            })
+        return out
+
     # ---- orders ---------------------------------------------------------
     def market_order(self, symbol, qty, side, stop=None, intent="open"):
         with _MUTATION:

@@ -63,6 +63,17 @@
   .limits { color: var(--dim); font-size: 12px; margin-top: 12px; }
   #err { display: none; margin: 12px 16px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 8px; color: var(--red); font-size: 13px; }
   #feed { max-height: 520px; overflow-y: auto; }
+  .books { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .bookcard { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; min-width: 0; }
+  .bookcard.stocks { border-top: 3px solid var(--blue); } .bookcard.crypto { border-top: 3px solid var(--amber); }
+  .bookcard h2 { margin: 0 0 10px; font: 600 11px var(--mono); color: var(--dim); letter-spacing: .1em; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .bookcard .big { font: 600 30px var(--mono); letter-spacing: -.02em; margin-bottom: 10px; }
+  .bookcard .grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
+  .bookcard .v { font-size: 15px; }
+  .bookpos { margin-top: 12px; }
+  .recon { margin-top: 10px; color: var(--dim); font: 12px var(--mono); }
+  .recon .warn { color: var(--amber); }
+  @media (max-width: 760px) { .books { grid-template-columns: 1fr; } }
   @media (max-width: 520px) {
     .hero .big { font-size: 30px; }
     .ev { grid-template-columns: 44px 1fr; } .ev .tag { grid-column: 2; grid-row: 1; } .ev .body { grid-column: 1 / -1; }
@@ -84,8 +95,22 @@
 </header>
 <div id="err"></div>
 <main>
+  <section class="wide" id="booksWrap">
+    <div class="books">
+      <div class="bookcard stocks" id="bookStocks">
+        <h2><span>STOCKS PAPER BALANCE</span><span class="pill c-dim" id="bookStocksStatus">—</span></h2>
+        <div class="empty">Waiting for the stocks book…</div>
+      </div>
+      <div class="bookcard crypto" id="bookCrypto">
+        <h2><span>CRYPTO PAPER BALANCE</span><span class="pill c-dim" id="bookCryptoStatus">—</span></h2>
+        <div class="empty">Waiting for the crypto book…</div>
+      </div>
+    </div>
+    <div class="recon" id="bookRecon"></div>
+  </section>
+
   <section class="panel wide">
-    <h2>PAPER BALANCE <span class="c-dim" id="updated"></span></h2>
+    <h2>ALPACA ACCOUNT (COMBINED) <span class="c-dim" id="updated"></span></h2>
     <div class="hero">
       <div><div class="k">Equity</div><div class="big" id="equity">—</div></div>
       <div><div class="k">Today</div><div class="v" id="pnl">—</div></div>
@@ -213,6 +238,72 @@ function renderSetupPnl(block) {
     <td class="${cls(r.expectancy)}">${usd(r.expectancy || 0, true)}</td>
     <td class="${cls(r.net_pnl)}">${usd(r.net_pnl || 0, true)}</td>
     <td class="down">${usd(-(r.max_drawdown || 0))}</td></tr>`).join("") + `</table>`;
+}
+
+function pctText(n) { return (n > 0 ? "+" : "") + Number(n || 0).toFixed(2) + "%"; }
+function bookStatusClass(status) {
+  const s = String(status || "").toLowerCase();
+  if (s.includes("halt") || s.includes("crash") || s === "off" || s === "disabled") return "c-red";
+  if (s.includes("pause") || s.includes("closed")) return "c-amber";
+  if (s.includes("run") || s === "active" || s === "ok") return "c-green";
+  return "c-dim";
+}
+function renderBook(name, b) {
+  const box = $(name === "stocks" ? "bookStocks" : "bookCrypto");
+  const title = name === "stocks" ? "STOCKS PAPER BALANCE" : "CRYPTO PAPER BALANCE";
+  if (!b) {
+    box.innerHTML = '<h2><span>' + title + '</span></h2><div class="empty">Virtual books are off (VIRTUAL_BOOKS_ENABLED=0) or Alpaca has not answered yet.</div>';
+    return;
+  }
+  const status = String(b.status || "—").toUpperCase();
+  const items = [
+    ["Cash", usd(b.cash), b.cash < 0 ? "down" : ""],
+    ["Deployed", usd(b.deployed), ""],
+    ["Day P&L", usd(b.day_pnl, true) + " (" + pctText(b.day_pnl_pct) + ")", cls(b.day_pnl)],
+    ["Total P&L", usd(b.total_pnl, true) + " (" + pctText(b.total_pnl_pct) + ")", cls(b.total_pnl)],
+    ["Unrealized", usd(b.unrealized_pnl, true), cls(b.unrealized_pnl)],
+    ["Realized", usd(b.realized_pnl, true), cls(b.realized_pnl)],
+    ["Realized today", usd(b.day_realized_pnl, true), cls(b.day_realized_pnl)],
+    ["Started with", usd(b.starting_equity), ""],
+    ["Open", String(b.open_positions || 0), ""],
+  ];
+  const pos = b.positions || [];
+  const crypto = name === "crypto";
+  let table = '<div class="empty">' + (crypto ? "No crypto open" : "No stocks open") + "</div>";
+  if (pos.length) {
+    table = '<div class="scroll"><table><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Now</th>' +
+      (crypto ? "<th>Stop</th><th>Target</th>" : "") + "<th>Value</th><th>P&amp;L</th></tr>" +
+      pos.map(p => {
+        const short = p.side === "short" || p.qty < 0;
+        return "<tr><td>" + esc(p.symbol) + '</td><td class="' + (short ? "down" : "up") + '">' + (short ? "SHORT" : "LONG") + "</td><td>" + qtyText(p.qty) +
+          "</td><td>" + priceText(p.avg_entry) + "</td><td>" + priceText(p.price) + "</td>" +
+          (crypto ? "<td>" + priceText(p.stop) + "</td><td>" + priceText(p.target) + "</td>" : "") +
+          "<td>" + usd(Math.abs(p.market_value || 0)) + '</td><td class="' + cls(p.unrealized_pnl) + '">' + usd(p.unrealized_pnl || 0, true) + "</td></tr>";
+      }).join("") + "</table></div>";
+  }
+  const note = b.halted_reason ? '<div class="limits c-red">' + esc(b.halted_reason) + "</div>" : "";
+  const over = b.over_allocated ? '<div class="limits c-amber">Positions open at the split were worth more than this book\'s allocation, so cash started below zero. New entries wait until cash is positive.</div>' : "";
+  box.innerHTML = '<h2><span>' + title + '</span><span class="pill ' + bookStatusClass(b.status) + '">' + esc(status) + "</span></h2>" +
+    '<div class="k">Equity</div><div class="big">' + usd(b.equity) + "</div>" +
+    '<div class="grid">' + items.map(([k, v, c]) => '<div><div class="k">' + k + '</div><div class="v ' + c + '">' + v + "</div></div>").join("") + "</div>" +
+    note + over + '<div class="bookpos">' + table + "</div>";
+}
+function renderBooks(books) {
+  const recon = $("bookRecon");
+  if (!books || books.error) {
+    renderBook("stocks", null); renderBook("crypto", null);
+    recon.textContent = books && books.error ? "Virtual books error: " + books.error : "";
+    return;
+  }
+  renderBook("stocks", books.stocks); renderBook("crypto", books.crypto);
+  const r = books.reconciliation || {};
+  if (r.alpaca_equity == null) { recon.textContent = ""; return; }
+  const drift = Number(r.unexplained_drift != null ? r.unexplained_drift : r.drift || 0);
+  const warn = Math.abs(drift) >= Math.max(5, Math.abs(r.alpaca_equity) * 0.001);
+  recon.innerHTML = "Stocks " + usd(books.stocks.equity) + " + Crypto " + usd(books.crypto.equity) + " = " + usd(r.combined_virtual_equity) +
+    " · Alpaca " + usd(r.alpaca_equity) + ' · <span class="' + (warn ? "warn" : "") + '">drift ' + usd(drift, true) + "</span>" +
+    (Math.abs(r.allocation_gap || 0) >= 0.01 ? " · allocation gap " + usd(r.allocation_gap, true) : "") +
+    (r.initialized_at ? " · split since " + esc(String(r.initialized_at).slice(0, 16).replace("T", " ")) + " UTC" : "");
 }
 
 function drawCurve() {
@@ -351,6 +442,7 @@ async function refresh() {
       <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl || 0, true)} (${Number(p.unrealized_pnl_pct || 0).toFixed(1)}%)</td></tr>`).join("") + `</table>` : "No crypto open";
 
   renderSetupPnl(s.setup_pnl);
+  renderBooks(s.books);
 
   const tr = (s.stats && s.stats.trades) || [];
   $("trades").className = tr.length ? "scroll" : "empty";

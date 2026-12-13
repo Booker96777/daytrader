@@ -18,6 +18,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 import config
 import setup_pnl
 import stats
+import virtual_books
 from agent import Trader, log
 from broker import Broker
 from config import is_crypto_position, normalize_crypto_symbol
@@ -148,6 +149,42 @@ def _record_crypto_closes(trader, positions):
     trader.risk.save()
 
 
+def books_payload(account, positions, crypto_view=None, clock=None):
+    """Stocks and Crypto virtual paper balances plus the Alpaca reconciliation.
+
+    None when the books are off (VIRTUAL_BOOKS_ENABLED=0) or Alpaca did not
+    answer, so the dashboard falls back to the whole-account view.
+    """
+    books = virtual_books.books_for(broker)
+    if books is None or not account:
+        return None
+    try:
+        views = books.refresh(broker, account=account, positions=positions)
+    except Exception as e:
+        return {"error": str(e)}
+    if not views:
+        return None
+    crypto_view = crypto_view or {}
+    # Crypto rows carry the engine's stop / target / setup.
+    if crypto_view.get("positions") is not None:
+        views["crypto"]["positions"] = crypto_view["positions"]
+    views["crypto"]["status"] = crypto_view.get("status") or (
+        "running" if crypto_status.get("running") else "off")
+    views["crypto"]["halted_reason"] = crypto_view.get("halted_reason")
+    views["crypto"]["trades_today"] = crypto_view.get("trades_today")
+    if agent_status.get("crashed"):
+        stock_status = "crashed"
+    elif not agent_status.get("running"):
+        stock_status = "off"
+    elif clock and not clock.get("is_open"):
+        stock_status = "market closed"
+    else:
+        stock_status = "running"
+    views["stocks"]["status"] = stock_status
+    views["stocks"]["halted_reason"] = agent_status.get("crashed")
+    return views
+
+
 @app.route("/")
 @protected
 def index():
@@ -183,6 +220,7 @@ def state():
         exposure["combined_pct"] = exposure["combined"] / equity * 100
     out["crypto"] = crypto
     out["exposure"] = exposure
+    out["books"] = books_payload(out.get("account"), positions, crypto, out.get("clock"))
     crypto_status_public = {k: v for k, v in crypto_status.items() if k != "trader"}
     out["crypto_engine"] = crypto_status_public
     out["setup_pnl"] = setup_pnl.public_summary()

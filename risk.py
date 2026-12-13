@@ -181,7 +181,8 @@ class RiskManager:
 
         Applies to longs and shorts. Closing an existing position is not checked here.
         """
-        equity = float(account.get("equity") or 0)
+        # PDT is a rule on the real Alpaca account, not on a virtual book.
+        equity = float(account.get("alpaca_equity", account.get("equity")) or 0)
         if equity >= config.PDT_MIN_EQUITY:
             return None
         if account.get("pattern_day_trader"):

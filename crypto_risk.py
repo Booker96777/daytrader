@@ -450,12 +450,14 @@ class CryptoRisk:
         attributed = float(detail["attributed"]) + (mark - float(anchor_mark))
         return min(mark, attributed)
 
-    def check_daily_loss(self, positions, equity, all_positions=None):
+    def check_daily_loss(self, positions, equity, all_positions=None, basis_equity=None):
         """Halt when real crypto P&L, fees included, is through the daily limit.
 
         `positions` is the crypto book (mark-to-market). `all_positions`
         includes stocks so their P&L is not charged to crypto. When the
         caller only has the crypto book, stock P&L is treated as flat.
+        `basis_equity`, when given, is the Crypto virtual book's start-of-day
+        equity, so the percent limit is measured against crypto's own money.
         """
         if all_positions is None:
             all_positions = positions
@@ -465,6 +467,8 @@ class CryptoRisk:
         self.pnl_detail = detail
         pnl = min(mark, float(detail["attributed"]))
         anchor = float(detail.get("anchor") or equity or 0)
+        if basis_equity:
+            anchor = float(basis_equity)
         pct = (pnl / anchor * 100) if anchor else 0.0
         limit = config.CRYPTO_DAILY_LOSS_LIMIT_PCT
         if pct <= -limit:

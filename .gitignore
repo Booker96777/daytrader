@@ -4,3 +4,5 @@ trader_log.jsonl
 crypto_state.json
 setup_pnl.json
 venv/
+virtual_books.json
+.venv/

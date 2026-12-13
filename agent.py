@@ -10,6 +10,7 @@ import anthropic
 
 import config
 import market
+import virtual_books
 from broker import Broker, fit_stop, held_for_orders, stop_rejection_base
 from clocks import as_time
 from risk import RiskManager, order_intent, shares_for, signed_qty
@@ -119,8 +120,11 @@ def format_headlines(items):
 
 
 class Trader:
-    def __init__(self, broker=None, client=None):
+    def __init__(self, broker=None, client=None, books=None):
         self.broker = broker or Broker()
+        # Stocks virtual paper book. None (test doubles, or VIRTUAL_BOOKS_ENABLED=0)
+        # keeps the old whole-account sizing.
+        self.books = books if books is not None else virtual_books.books_for(self.broker)
         self.client = client or anthropic.Anthropic(api_key=config.ANTHROPIC_KEY)
         self.risk = RiskManager()
         self.notes = "No open plans yet."
@@ -132,7 +136,7 @@ class Trader:
     def run_tool(self, name, args):
         b = self.broker
         if name == "get_account":
-            return b.account()
+            return self._account()
         if name == "get_positions":
             return b.positions()
         if name == "get_snapshot":
@@ -151,8 +155,10 @@ class Trader:
     def place_order(self, args):
         symbol, qty, side = args["symbol"].upper(), args["qty"], args["side"]
         stop, target = args.get("stop"), args.get("target")
-        acct, pos = self.broker.account(), self.broker.positions()
+        pos = self.broker.positions()
+        acct = self._account(pos)
         held_pos = next((p for p in pos if p["symbol"] == symbol), None)
+        pos = self._stock_positions(pos)
         held = signed_qty(held_pos)
         try:
             intent = order_intent(side, held, qty)
@@ -190,6 +196,31 @@ class Trader:
         except Exception:
             pass
         return {"submitted": True, "approx_price": price, "intent": intent, **result}
+
+    def _account(self, positions=None):
+        """Account snapshot for sizing and risk, scoped to the Stocks book.
+
+        Equity, cash, day P&L, and buying power become the Stocks book's own
+        figures (never more than Alpaca really allows). The real numbers stay
+        under alpaca_* keys. Falls back to the whole account if the book fails.
+        """
+        acct = self.broker.account()
+        books = getattr(self, "books", None)
+        if books is None:
+            return acct
+        try:
+            pos = positions if positions is not None else (self.broker.positions() or [])
+            books.refresh(self.broker, account=acct, positions=pos)
+            return books.scope_account("stocks", acct, pos)
+        except Exception as e:
+            log("error", error=f"stocks book unavailable, using the whole account: {e}")
+            return acct
+
+    def _stock_positions(self, positions):
+        """With virtual books on, crypto lives in its own book and does not count here."""
+        if getattr(self, "books", None) is None:
+            return positions
+        return [p for p in positions or [] if not config.is_crypto_position(p)]
 
     def _quote_price(self, symbol, side):
         q = self.broker.quote(symbol) or {}
@@ -377,7 +408,7 @@ class Trader:
             factor = sig["size_factor"]
             if reduced:
                 factor = min(factor, config.FALLBACK_SIZE_FACTOR)
-            acct = self.broker.account()
+            acct = self._account()
             qty = shares_for(sig["entry"], sig["stop"], acct, factor)
             if qty < 1:
                 continue
@@ -395,7 +426,7 @@ class Trader:
 
     # ---- one agent cycle ------------------------------------------------
     def cycle(self, clock):
-        acct = self.broker.account()
+        acct = self._account()
         if self.risk.check_daily_loss(acct):
             log("halted", why=self.risk.halted_reason)
             self._flatten_equities("daily loss limit")
