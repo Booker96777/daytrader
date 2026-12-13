@@ -176,6 +176,18 @@ def _flag(env, key, default):
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _as_bool(value):
+    """Bool from env text. "false", "0", "no", and "off" (any case) are False."""
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"false", "0", "no", "off"}:
+        return False
+    if text in {"true", "1", "yes", "on"}:
+        return True
+    raise ValueError(f"not a boolean: {value!r}")
+
+
 def _pick(env, key, default, cast):
     raw = env.get(key)
     if _blank(raw):
@@ -289,6 +301,7 @@ def resolve_settings(env=None):
         "crypto_trail_arm_pct": _pick(env, "CRYPTO_TRAIL_ARM_PCT", 1.25, float),
         "crypto_cooldown_minutes": _pick(env, "CRYPTO_COOLDOWN_MINUTES", 30, int),
         "crypto_stop_limit_band_pct": _pick(env, "CRYPTO_STOP_LIMIT_BAND_PCT", 0.5, float),
+        "crypto_require_trend": _pick(env, "CRYPTO_REQUIRE_TREND", True, _as_bool),
     }
 
 
@@ -359,6 +372,8 @@ CRYPTO_MAX_SPREAD_PCT = _S["crypto_max_spread_pct"]
 CRYPTO_TRAIL_ARM_PCT = _S["crypto_trail_arm_pct"]
 CRYPTO_COOLDOWN_MINUTES = _S["crypto_cooldown_minutes"]
 CRYPTO_STOP_LIMIT_BAND_PCT = _S["crypto_stop_limit_band_pct"]
+# Set CRYPTO_REQUIRE_TREND=false to let crypto longs through without the uptrend check.
+CRYPTO_REQUIRE_TREND = _S["crypto_require_trend"]
 # Alpaca rejects crypto orders under $1 notional. The asset's own min qty still applies.
 CRYPTO_MIN_NOTIONAL = float(os.getenv("CRYPTO_MIN_NOTIONAL", "1") or 1)
 # Headroom so a market buy is not rejected for fees or a tick of slippage.
@@ -401,7 +416,7 @@ def crypto_signal_params():
         "taker_fee_pct": CRYPTO_TAKER_FEE_PCT,
         "spread_buffer_pct": CRYPTO_SPREAD_BUFFER_PCT,
         "max_spread_pct": CRYPTO_MAX_SPREAD_PCT,
-        "require_trend": True,
+        "require_trend": CRYPTO_REQUIRE_TREND,
         "allow_near": False,
     }
 
