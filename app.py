@@ -16,6 +16,7 @@ from functools import wraps
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 import config
+import pipeline
 import setup_pnl
 import stats
 import virtual_books
@@ -230,6 +231,13 @@ def state():
     out["crypto_engine"] = crypto_status_public
     out["setup_pnl"] = setup_pnl.public_summary()
     out["events"] = [e for e in read_log() if e.get("type") in FEED_TYPES][-60:]
+    # Display only: last event per pipeline stage and the latest decision, for the
+    # dashboard's pipeline strip. It reads the log tail, so the periodic
+    # setup_pnl_summary lines cannot push real events out of view.
+    try:
+        out["pipeline"] = pipeline.build(pipeline.tail_rows(config.LOG_FILE))
+    except Exception as e:
+        out["pipeline"] = {"stages": [], "signal": None, "error": str(e)}
     return jsonify(out)
 
 
