@@ -5,6 +5,8 @@ every minute during market hours, scores the whole watchlist in one batched pull
 to take the trade. It can buy, sell, short, or cover. A password-protected dashboard shows
 your paper balance, trade stats and the agent's thinking, and you can open it from your phone.
 
+Planning docs and AI ground rules: [docs/AGENTS.md](docs/AGENTS.md).
+
 ## Files
 
 ```
