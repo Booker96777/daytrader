@@ -55,6 +55,8 @@ Then in the Railway project, open the service → **Variables** and add:
 | `ALPACA_API_KEY` | your Alpaca paper key |
 | `ALPACA_SECRET_KEY` | your Alpaca paper secret |
 | `ANTHROPIC_API_KEY` | your Anthropic key |
+| `LLM_PROVIDER` | optional. `anthropic` (default) or `xai` to run the stock agent on Grok |
+| `XAI_API_KEY` | your xAI key, only needed when `LLM_PROVIDER=xai` (`XAI_MODEL` defaults to `grok-4.7`) |
 | `DASHBOARD_PASSWORD` | any password you'll remember |
 
 Finally **Settings → Networking → Generate Domain**. That URL is your dashboard.
