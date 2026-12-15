@@ -9,8 +9,7 @@ python -m pytest -q
 
 ## Current count
 
-- `main` at `a66a4fc` (after PR #13): **300 tests collected, 300 passed** (counted with `pytest --collect-only` and a full run).
-- Open PR #12 (dashboard visual upgrades) is based on the commit before PR #13 and collects 302 tests, so it adds 24 on top of its base. After #12 is rebased on current `main`, expect about 324. Recount rather than relying on this.
+- `main` at `713f099` (after PR #12 and PR #13): **324 tests collected, 324 passed** (counted with `pytest --collect-only` and a full run).
 
 | File | Tests |
 | --- | --- |
@@ -20,6 +19,7 @@ python -m pytest -q
 | `tests/test_session.py` | 28 |
 | `tests/test_virtual_books.py` | 28 |
 | `tests/test_risk.py` | 25 |
+| `tests/test_pipeline.py` | 24 |
 | `tests/test_llm.py` | 22 |
 | `tests/test_backtest.py` | 17 |
 | `tests/test_watchlist.py` | 12 |

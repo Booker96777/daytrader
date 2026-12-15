@@ -2,7 +2,7 @@
 
 Claude trades a paper stock account on its own. On the default (aggressive) setting it wakes
 every minute during market hours, scores the whole watchlist in one batched pull, and is told
-to take the trade. It can buy, sell, short, or cover. A password-protected dashboard shows
+to take the trade. It can buy, sell, short, or cover. A public dashboard (no password, by the owner's choice; `DASHBOARD_PASSWORD` is left empty) shows
 your paper balance, trade stats and the agent's thinking, and you can open it from your phone.
 
 Planning docs and AI ground rules: [docs/AGENTS.md](docs/AGENTS.md).

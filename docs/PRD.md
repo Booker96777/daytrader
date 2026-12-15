@@ -1,6 +1,6 @@
 # PRD: Daytrader
 
-Status: describes `main` at `a66a4fc` (PR #13 merged). Written from the code, not from plans.
+Status: describes `main` at `713f099` (PR #12 and PR #13 merged). Written from the code, not from plans.
 
 ## What it is
 
@@ -9,7 +9,7 @@ Daytrader is a **paper-trading** day-trading bot with two independent books on o
 - **Stocks**: an AI agent (`agent.py`). Each cycle during US market hours it gets a watchlist snapshot, ranked setups and headlines, and uses tools to buy, sell, short or cover. The model API is picked by `LLM_PROVIDER` (`anthropic` by default, or `xai` for Grok). Longs and shorts, day trades only; stock positions are flattened `FLATTEN_MINUTES_BEFORE_CLOSE` (default 10) minutes before the close.
 - **Crypto**: a rule-based 24/7 engine (`crypto_agent.py`). Long-only, no model calls. Signals on 15-minute bars, stops/targets checked every minute, a broker-side GTC stop-limit as a backstop.
 - **Virtual books** (`virtual_books.py`): the single Alpaca cash balance is split into a Stocks book and a Crypto book, so each engine is sized and halted against its own money. Each book has a **profit vault**: realized profit above the book's base (`BOOK_BASE_CAPITAL`, default 50000) is swept into the vault and never traded; unrealized gains are never swept; the vault never refills losses.
-- **Dashboard** (`static/index.html`, served by `app.py`): a single page that polls `GET /api/state` every 10 seconds. It shows the two book cards with vaults, live per-book equity charts with trade markers, the combined Alpaca account, crypto status, stats, positions, closed trades, per-setup P&L, and the agent and crypto feeds. Buttons: CLOSE ALL, CLOSE CRYPTO, RESUME CRYPTO (each asks for confirmation).
+- **Dashboard** (`static/index.html`, served by `app.py`): a single page that polls `GET /api/state` every 10 seconds. It shows a hero combined P&L with trade stats and a last-12 dot grid, a pipeline strip with a signal line, a ticker tape of watched symbols, the two book cards with vaults, live per-book equity charts with trade markers, the combined Alpaca account, crypto status, stats, positions, closed trades, per-setup P&L, and the agent and crypto feeds. Buttons: CLOSE ALL, CLOSE CRYPTO, RESUME CRYPTO (each asks for confirmation).
 
 It is hosted on Railway (see [ARCHITECTURE.md](ARCHITECTURE.md)). The dashboard is public by the owner's choice.
 

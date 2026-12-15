@@ -1,6 +1,6 @@
 # Architecture
 
-Source: `main` at `a66a4fc`.
+Source: `main` at `713f099` (after PR #12 and PR #13).
 
 ## Stack
 
@@ -39,7 +39,8 @@ Source: `main` at `a66a4fc`.
 | `stats.py` | fills to round trips, win rate, P&L stats |
 | `clocks.py` | safe time comparisons |
 | `backtest.py` | offline replay of historical bars through the live setups |
-| `static/index.html` | the dashboard |
+| `pipeline.py` | read-only dashboard view: maps event-log rows to pipeline stages and the latest decision (display only, places no orders) |
+| `static/index.html` | the dashboard, including the PR #12 hero P&L, pipeline strip, signal line, ticker and badges |
 
 ## Data flow
 
@@ -52,8 +53,19 @@ Alpaca API (paper)
   -> virtual_books.py splits fills into Stocks and Crypto books, sweeps vaults
   -> equity_history.py records curves and markers; setup_pnl.py records setup stats
   -> GET /api/state (app.py) assembles books, charts, account, stats, positions, feeds
+  -> pipeline.py reads the tail of the event log and adds the `pipeline` key
   -> static/index.html polls /api/state every 10 s and renders
 ```
+
+### `pipeline` in `/api/state`
+
+PR #12 added `pipeline.py` and a `pipeline` key to `GET /api/state`. `pipeline.tail_rows()` reads only the last 800,000 bytes of `LOG_FILE`, and `pipeline.build()` returns:
+
+- `stages`: 11 stages, each with `id`, `book`, `label`, `module`, `types`, `last_ts`, `last_type`, `age_s`, `count_1h` (events in the last 60 minutes) and a plain-language `detail`. Stocks: data + signals (`cycle_start`), AI decision (`thought`, `summary`, `tool`), risk gate (`blocked`, `declined`, `halted`), executor (`trade` open, `fallback`), exit manager (`trade` close, `flatten`), setup P&L (`setup_pnl` for stocks). Crypto: data + signals (`crypto_account`), risk gate (`crypto_blocked`, `crypto_declined`, `crypto_halt`), executor (`crypto_trade`), exit manager (`crypto_stop`, `crypto_target`, `crypto_trail`, `crypto_flatten`), setup P&L (`setup_pnl` for crypto). There is no crypto AI stage and no separate sizing stage.
+- `signal`: the newest decision event (`trade`, `fallback`, `blocked`, `declined`, `halted`, `flatten`, `crypto_trade`, `crypto_blocked`, `crypto_declined`, `crypto_halt`, `crypto_stop`, `crypto_target`, `crypto_flatten`) with `ts`, `type`, `tone`, `text`, `book`, `age_s` and `score` (only if the event has one), or `null`.
+- `window_minutes` (60) and `server_time`.
+
+If building it fails, `pipeline` is `{"stages": [], "signal": null, "error": ...}` and the rest of the payload is unaffected.
 
 Both engines write events to `LOG_FILE` (`trader_log.jsonl`) through `agent.log()`, which also prints to stdout. `/api/state` returns the last 60 feed events of known types.
 
