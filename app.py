@@ -17,7 +17,6 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 
 import config
 import llm
-import pipeline
 import setup_pnl
 import stats
 import virtual_books
@@ -25,6 +24,7 @@ from agent import Trader, log
 from broker import Broker
 from config import is_crypto_position, normalize_crypto_symbol
 from crypto_agent import CryptoTrader
+import pipeline  # dashboard pipeline view (display only)
 
 app = Flask(__name__, static_folder="static")
 broker = Broker()
