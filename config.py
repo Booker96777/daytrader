@@ -311,13 +311,23 @@ _S = resolve_settings()
 ALPACA_KEY = os.getenv("ALPACA_API_KEY", "")
 ALPACA_SECRET = os.getenv("ALPACA_SECRET_KEY", "")
 ANTHROPIC_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+XAI_KEY = os.getenv("XAI_API_KEY", "")
 
 # --- Money mode ---------------------------------------------------------
 # Paper unless you set LIVE_TRADING=yes-i-understand-the-risk. Anything else = paper.
 LIVE = os.getenv("LIVE_TRADING", "") == "yes-i-understand-the-risk"
 
 # --- The agent's brain --------------------------------------------------
-MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+# LLM_PROVIDER picks the stock agent's model API: "anthropic" (default) or "xai" (Grok).
+LLM_PROVIDER = (os.getenv("LLM_PROVIDER", "") or "anthropic").strip().lower()
+XAI_BASE_URL = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1")
+# "responses" is xAI's primary API; "chat" is the deprecated /chat/completions.
+XAI_API_MODE = os.getenv("XAI_API_MODE", "responses").strip().lower()
+XAI_MODEL = os.getenv("XAI_MODEL", "grok-4.7")
+# MODEL is the model name for whichever provider is active.
+MODEL = XAI_MODEL if LLM_PROVIDER in ("xai", "grok", "x.ai") else os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+# Output budget per model call. Grok reasoning tokens count toward it, so it is larger.
+MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "8000" if LLM_PROVIDER in ("xai", "grok", "x.ai") else "2000"))
 MAX_TOOL_STEPS = int(os.getenv("MAX_TOOL_STEPS", "12"))
 
 AGGRESSION = _S["aggression"]

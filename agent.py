@@ -6,9 +6,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import anthropic
-
 import config
+import llm
 import market
 import virtual_books
 from broker import Broker, fit_stop, held_for_orders, stop_rejection_base
@@ -125,7 +124,7 @@ class Trader:
         # Stocks virtual paper book. None (test doubles, or VIRTUAL_BOOKS_ENABLED=0)
         # keeps the old whole-account sizing.
         self.books = books if books is not None else virtual_books.books_for(self.broker)
-        self.client = client or anthropic.Anthropic(api_key=config.ANTHROPIC_KEY)
+        self.client = client or llm.make_client()
         self.risk = RiskManager()
         self.notes = "No open plans yet."
         self.recent = []  # last few cycle summaries
@@ -463,7 +462,7 @@ class Trader:
 
     def _converse(self, clock, messages):
         for _ in range(config.MAX_TOOL_STEPS):
-            resp = self.client.messages.create(model=config.MODEL, max_tokens=2000,
+            resp = self.client.messages.create(model=config.MODEL, max_tokens=config.MAX_OUTPUT_TOKENS,
                                                system=SYSTEM_PROMPT, tools=TOOLS, messages=messages)
             messages.append({"role": "assistant", "content": resp.content})
             results, done = [], False
@@ -562,7 +561,7 @@ class Trader:
 
 
 if __name__ == "__main__":
-    if not (config.ALPACA_KEY and config.ALPACA_SECRET and config.ANTHROPIC_KEY):
+    if not (config.ALPACA_KEY and config.ALPACA_SECRET and llm.api_key_for()):
         raise SystemExit("Missing keys. Copy .env.example to .env and fill it in (see README).")
     if config.LIVE:
         print("!!! LIVE TRADING WITH REAL MONEY. Ctrl+C now if that's not what you want. !!!")

@@ -16,6 +16,7 @@ from functools import wraps
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 import config
+import llm
 import setup_pnl
 import stats
 import virtual_books
@@ -316,8 +317,8 @@ def start_background():
 
 
 if __name__ == "__main__":
-    if not (config.ALPACA_KEY and config.ALPACA_SECRET and config.ANTHROPIC_KEY):
-        raise SystemExit("Missing keys. Set ALPACA_API_KEY, ALPACA_SECRET_KEY, ANTHROPIC_API_KEY.")
+    if not (config.ALPACA_KEY and config.ALPACA_SECRET and llm.api_key_for()):
+        raise SystemExit(f"Missing keys. Set ALPACA_API_KEY, ALPACA_SECRET_KEY, {llm.key_env_name()}.")
     if not PASSWORD:
         print("WARNING: DASHBOARD_PASSWORD is not set, so anyone with the link can see it.")
     start_background()
