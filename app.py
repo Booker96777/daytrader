@@ -24,6 +24,7 @@ from agent import Trader, log
 from broker import Broker
 from config import is_crypto_position, normalize_crypto_symbol
 from crypto_agent import CryptoTrader
+import pipeline  # dashboard pipeline view (display only)
 
 app = Flask(__name__, static_folder="static")
 broker = Broker()
@@ -231,6 +232,13 @@ def state():
     out["crypto_engine"] = crypto_status_public
     out["setup_pnl"] = setup_pnl.public_summary()
     out["events"] = [e for e in read_log() if e.get("type") in FEED_TYPES][-60:]
+    # Display only: last event per pipeline stage and the latest decision, for the
+    # dashboard's pipeline strip. It reads the log tail, so the periodic
+    # setup_pnl_summary lines cannot push real events out of view.
+    try:
+        out["pipeline"] = pipeline.build(pipeline.tail_rows(config.LOG_FILE))
+    except Exception as e:
+        out["pipeline"] = {"stages": [], "signal": None, "error": str(e)}
     return jsonify(out)
 
 
