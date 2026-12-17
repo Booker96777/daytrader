@@ -348,18 +348,24 @@ def _ledger_context(book, symbol, when):
     Entries read the open lot. Exits read the newest closed trade for that
     symbol if it closed within 15 minutes of the fill, else fall back to the
     open lot, else (None, "") - a broker-side stop has no ledger entry.
+    If a fresh lot was opened after that closed trade and the fill belongs to
+    the new lot, return the new lot rather than the earlier close's exit reason.
     """
     import setup_pnl
     ledger = setup_pnl.get_ledger()
     klass = "crypto" if book == "crypto" else "stock"
     key = f"{klass}:{symbol}"
     lot = ledger.opens.get(key) or {}
+    lot_opened = _parse_time(lot.get("opened_at"))
     stamp = when.timestamp() if when else time.time()
     for trade in reversed(ledger.trades[-200:]):
         if trade.get("symbol") != symbol or trade.get("asset_class") != klass:
             continue
         closed = _parse_time(trade.get("closed_at"))
         if closed is not None and -60 <= stamp - closed.timestamp() <= 900:
+            if (lot_opened is not None and lot_opened > closed
+                    and stamp >= lot_opened.timestamp() - 60):
+                return lot.get("setup"), lot.get("reason") or ""
             return trade.get("setup"), trade.get("exit_reason") or ""
         break
     return lot.get("setup"), lot.get("reason") or ""

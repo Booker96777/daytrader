@@ -89,30 +89,31 @@ def fee_dollars(price, qty, asset_class, costs):
 def resolve_exit(side, bar, stop, target):
     """Stop, target, or neither. When a bar trades through both, the stop fills.
 
-    A gap through the stop or the target fills at the open.
+    A gap through the stop or the target fills at the open. Pass target=None
+    for trailed positions that do not exit at a fixed target.
     """
     opened = float(bar["o"])
     high = float(bar["h"])
     low = float(bar["l"])
     stop = float(stop)
-    target = float(target)
+    target = None if target is None else float(target)
     if side == "long":
         if opened <= stop:
             return "stop", opened
-        if opened >= target:
+        if target is not None and opened >= target:
             return "target", opened
         if low <= stop:
             return "stop", stop
-        if high >= target:
+        if target is not None and high >= target:
             return "target", target
         return None, None
     if opened >= stop:
         return "stop", opened
-    if opened <= target:
+    if target is not None and opened <= target:
         return "target", opened
     if high >= stop:
         return "stop", stop
-    if low <= target:
+    if target is not None and low <= target:
         return "target", target
     return None, None
 
@@ -410,16 +411,37 @@ class Backtester:
         self.day_start_equity = self._equity()
 
     def _manage(self, pos, bar, stamp):
-        reason, raw = resolve_exit(pos["side"], bar, pos["stop"], pos["target"])
+        trail_or = bool(pos.get("trail_or_break"))
+        target = None if trail_or else pos["target"]
+        reason, raw = resolve_exit(pos["side"], bar, pos["stop"], target)
         if reason:
-            if (reason == "stop" and pos["asset_class"] == "crypto"
-                    and float(pos["stop"]) > float(pos["initial_stop"]) + 1e-9):
-                reason = "trail"
+            if reason == "stop":
+                if (pos["asset_class"] == "crypto"
+                        and float(pos["stop"]) > float(pos["initial_stop"]) + 1e-9):
+                    reason = "trail"
+                elif trail_or:
+                    tighter = (
+                        float(pos["stop"]) > float(pos["initial_stop"]) + 1e-9
+                        if pos["side"] == "long"
+                        else float(pos["stop"]) < float(pos["initial_stop"]) - 1e-9
+                    )
+                    if tighter:
+                        reason = "trail"
             self._close(pos, raw, reason, stamp)
             return
         if pos["asset_class"] == "crypto" and pos["side"] == "long":
             plan = pos["plan"]
             crypto_market.ratchet_stop(plan, float(bar["h"]), arm_pct=float(config.CRYPTO_TRAIL_ARM_PCT or 0))
+            pos["stop"] = float(plan["stop"])
+        elif trail_or:
+            plan = pos["plan"]
+            params = self._stock_params_now()
+            extreme = float(bar["h"]) if pos["side"] == "long" else float(bar["l"])
+            market.ratchet_stock_stop(
+                plan, extreme,
+                arm_r=float(params.get("or_break_trail_arm_r", config.OR_BREAK_TRAIL_ARM_R)),
+                trail_r=float(params.get("or_break_trail_offset_r", config.OR_BREAK_TRAIL_OFFSET_R)),
+            )
             pos["stop"] = float(plan["stop"])
         pos["last"] = float(bar["c"])
 
@@ -462,6 +484,18 @@ class Backtester:
                 "initial_risk": abs(entry - stop), "peak": max(entry, float(bar["h"])),
             }
             self.cash -= entry * qty + fee
+        elif (asset == "stock" and pos["setup"] == "or_break"
+              and bool(self._stock_params_now().get("or_break_trail"))):
+            pos["trail_or_break"] = True
+            plan = {
+                "side": side, "entry": entry, "stop": stop, "initial_stop": stop,
+                "initial_risk": abs(entry - stop),
+            }
+            if side == "long":
+                plan["peak"] = max(entry, float(bar["h"]))
+            else:
+                plan["trough"] = min(entry, float(bar["l"]))
+            pos["plan"] = plan
         self.realized -= fee
         if asset == "stock":
             self.stock_trades += 1
@@ -669,26 +703,36 @@ class Backtester:
 
     def _queue_entries(self, stamp, by_symbol):
         stock, crypto = [], []
+        stock_params = self._stock_params_now()
+        stock_rows = []
+        stock_candidates = []
         for symbol, (idx, _bar) in by_symbol.items():
-            if symbol in self.open or symbol in self.pending:
-                continue
             history = self.series[symbol][:idx + 1]
             asset = self.klass[symbol]
             if asset == "stock":
                 if self.stock_halted or not self._in_entry_window(stamp):
                     continue
-                params = self._stock_params_now()
                 summary = market.summarize(
                     history, None, now=stamp,
-                    opening_range_minutes=params.get("opening_range_minutes") or 5)
-                stock.extend(market.signals_for(symbol, history, summary, params, now=stamp))
+                    opening_range_minutes=stock_params.get("opening_range_minutes") or 5)
+                summary["symbol"] = symbol
+                stock_rows.append(summary)
+                if symbol not in self.open and symbol not in self.pending:
+                    stock_candidates.append((symbol, history, summary))
             else:
+                if symbol in self.open or symbol in self.pending:
+                    continue
                 if self.crypto_halted or self._cooled(symbol, stamp):
                     continue
                 params = self._crypto_params_now()
                 summary = crypto_market.summarize(history, None, now=stamp)
                 crypto.extend(crypto_market.signals_for(
                     symbol, history, summary, params, now=stamp))
+        bench = market.benchmark_change(stock_rows)
+        for symbol, history, summary in stock_candidates:
+            stock.extend(market.signals_for(
+                symbol, history, summary, stock_params, now=stamp,
+                benchmark_change_pct=bench))
         self._take(stock, "stock", 1, stamp)
         try:
             per_cycle = max(int(config.CRYPTO_ENTRIES_PER_CYCLE or 1), 1)

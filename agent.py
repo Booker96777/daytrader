@@ -35,7 +35,7 @@ How you trade:
 
 Setups, loose enough that a near-miss still counts at smaller size. The opening range is the first {config.OPENING_RANGE_MINUTES} minutes after 9:30 ET. VWAP and the signal list are already computed. R is the distance from entry to stop.
 
-1. Opening-range breakout (long) or breakdown (short). Once the range is complete, a print through the high or the low is enough. A print that only tags the level is a near signal. Stop: just back through the level. Target: 1.5R.
+1. Opening-range breakout (long) or breakdown (short). New entries close at 12:00 ET. Longs: once the range is complete, a print through the high is enough (a tag is a near signal). Shorts: require a confirmed hold below the opening-range low AND relative weakness vs SPY/QQQ. Stop: just back through the level. Do NOT exit early at 1.5R—once an or_break trade reaches +1.5R, the engine automatically trails the stop to lock in gains and let winners run.
 2. Breakout or breakdown continuation. Price has cleared the opening range, tagged back to the level, and the last bar resumes. Stop: back through the level. Target: 1.5R.
 3. Failed-breakout reversal. A poke through the range that comes back in. Short the failed break above, buy the failed break below. Stop: beyond the poke. Target: 1.5R.
 4. VWAP reclaim (long) or rejection (short). A cross of VWAP, or a near tag that is moving the right way. Stop: back through VWAP. Target: 1.5R.
@@ -131,6 +131,10 @@ class Trader:
         self.recent = []  # last few cycle summaries
         self._opened_this_cycle = False
         self._last_decline = ""
+        self._cycle_now = None
+        self._trail_plans = {}
+        self._snapshot_by_symbol = {}
+        self._benchmark_change_pct = None
 
     # ---- tool dispatch --------------------------------------------------
     def run_tool(self, name, args):
@@ -186,6 +190,9 @@ class Trader:
         if intent == "open":
             self.risk.record_trade()
             self._opened_this_cycle = True
+            self._register_trail_plan(symbol, side, price, stop, args.get("reason", ""))
+        elif intent == "close" and abs(float(qty)) >= abs(held) - 1e-8:
+            self._trail_plans.pop(symbol, None)
         log("trade", symbol=symbol, qty=qty, side=side, price=price, stop=stop, target=target,
             intent=intent, reason=args.get("reason", ""), **result)
         # Observability only. A ledger failure must not change the order that already went out.
@@ -193,7 +200,7 @@ class Trader:
             from setup_pnl import track_stock_order
             track_stock_order(
                 intent, symbol, qty, side, price, stop, target, args.get("reason", ""),
-                held_pos if intent == "close" else None)
+                held_pos)
         except Exception:
             pass
         return {"submitted": True, "approx_price": price, "intent": intent, **result}
@@ -251,6 +258,152 @@ class Trader:
             return {"error": str(e)}
         return {"ok": True, "result": result, "stop": stop, "price": price, "intent": "close"}
 
+    def _now_et(self):
+        if self._cycle_now is not None:
+            return _as_dt(self._cycle_now).astimezone(_ET)
+        return datetime.now(_ET)
+
+    def _or_break_gate(self, symbol, side, reason):
+        """Enforce or_break noon cutoff and short relative-weakness gate."""
+        try:
+            from setup_pnl import canonical_setup
+            setup = canonical_setup(None, reason or "")
+        except Exception:
+            return None
+        if setup != "or_break":
+            return None
+        cutoff = config.OR_BREAK_CUTOFF
+        if (cutoff is not None and self._cycle_now is not None
+                and not market._before_or_break_cutoff(self._now_et(), cutoff)):
+            label = cutoff.strftime("%H:%M") if hasattr(cutoff, "strftime") else str(cutoff)
+            return f"or_break entries are closed at/after {label} ET."
+        if side == "sell" and config.OR_SHORT_REQUIRE_RW and self._benchmark_change_pct is not None:
+            row = self._snapshot_by_symbol.get(symbol)
+            if row is not None and not market.or_short_relative_weakness(
+                symbol, row, self._benchmark_change_pct, config.OR_SHORT_MIN_RW_PCT
+            ):
+                return (
+                    f"or_break short blocked: {symbol} ({row.get('change_pct')}%) does not show "
+                    f"relative weakness vs SPY/QQQ ({self._benchmark_change_pct:.2f}%)."
+                )
+        return None
+
+    def _register_trail_plan(self, symbol, side, entry, stop, reason):
+        if not config.OR_BREAK_TRAIL or stop in (None, "") or not entry:
+            return
+        try:
+            from setup_pnl import canonical_setup
+            if canonical_setup(None, reason or "") != "or_break":
+                return
+            entry_f, stop_f = float(entry), float(stop)
+        except Exception:
+            return
+        risk = abs(entry_f - stop_f)
+        if risk <= 0:
+            return
+        pos_side = "short" if side == "sell" else "long"
+        plan = {
+            "setup": "or_break", "side": pos_side, "entry": entry_f,
+            "stop": stop_f, "initial_stop": stop_f, "initial_risk": risk,
+        }
+        if pos_side == "long":
+            plan["peak"] = entry_f
+        else:
+            plan["trough"] = entry_f
+        self._trail_plans[symbol] = plan
+
+    def _recover_trail_plan(self, symbol, pos):
+        """Recover an or_break trail plan from setup_pnl.opens after a restart."""
+        try:
+            from setup_pnl import get_ledger
+            lot = (get_ledger().opens or {}).get(f"stock:{symbol}")
+        except Exception:
+            return None
+        if not lot or lot.get("setup") != "or_break":
+            return None
+        stop_v = lot.get("stop")
+        init_v = lot.get("initial_stop") if lot.get("initial_stop") not in (None, "") else stop_v
+        entry_v = lot.get("entry") or pos.get("avg_entry")
+        if stop_v in (None, "") or init_v in (None, "") or not entry_v:
+            return None
+        entry_f, stop_f, init_f = float(entry_v), float(stop_v), float(init_v)
+        risk = abs(entry_f - init_f)
+        if risk <= 0:
+            return None
+        pos_side = "short" if str(pos.get("side") or lot.get("side") or "long").lower() == "short" else "long"
+        plan = {
+            "setup": "or_break", "side": pos_side, "entry": entry_f,
+            "stop": stop_f, "initial_stop": init_f, "initial_risk": risk,
+        }
+        if pos_side == "long":
+            plan["peak"] = max(entry_f, float(pos.get("price") or entry_f))
+        else:
+            plan["trough"] = min(entry_f, float(pos.get("price") or entry_f))
+        self._trail_plans[symbol] = plan
+        return plan
+
+    def _replace_trailing_stop(self, symbol, qty, exit_side, new_stop):
+        if hasattr(self.broker, "replace_stop"):
+            return self.broker.replace_stop(symbol, qty, exit_side, new_stop)
+        if hasattr(self.broker, "cancel_open_orders"):
+            self.broker.cancel_open_orders(symbol)
+        return self.broker.stop_order(symbol, qty, exit_side, new_stop)
+
+    def _manage_or_break_trails(self):
+        """Trail stops on open or_break stock positions once unrealized profit reaches +1.5R."""
+        if not config.OR_BREAK_TRAIL:
+            return
+        try:
+            positions = self._stock_positions(self.broker.positions())
+        except Exception as e:
+            log("error", error=f"trail check skipped: {e}")
+            return
+        held_syms = set()
+        for pos in positions or []:
+            qty = signed_qty(pos)
+            if abs(qty) <= 0:
+                continue
+            sym = str(pos.get("symbol") or "").upper()
+            held_syms.add(sym)
+            price = float(pos.get("price") or 0)
+            if price <= 0:
+                continue
+            plan = self._trail_plans.get(sym) or self._recover_trail_plan(sym, pos)
+            if not plan or plan.get("setup") != "or_break":
+                continue
+            before = float(plan["stop"])
+            market.ratchet_stock_stop(
+                plan, price,
+                arm_r=config.OR_BREAK_TRAIL_ARM_R,
+                trail_r=config.OR_BREAK_TRAIL_OFFSET_R,
+            )
+            after = float(plan["stop"])
+            improved = (after > before + 1e-9) if plan["side"] == "long" else (after < before - 1e-9)
+            if not improved:
+                continue
+            exit_side = "buy" if plan["side"] == "short" else "sell"
+            shares = int(round(abs(qty)))
+            if shares < 1:
+                continue
+            try:
+                self._replace_trailing_stop(sym, shares, exit_side, after)
+            except Exception as e:
+                plan["stop"] = before
+                log("error", error=f"{sym} trailing stop update failed: {e}")
+                continue
+            self.risk.record_stop(sym, after)
+            try:
+                from setup_pnl import get_ledger
+                get_ledger().update_stop(symbol=sym, asset_class="stock", stop=after)
+            except Exception:
+                pass
+            log("stock_trail", symbol=sym, side=plan["side"], stop=after,
+                initial_stop=plan["initial_stop"], price=price,
+                peak=plan.get("peak"), trough=plan.get("trough"))
+        for sym in list(self._trail_plans):
+            if sym not in held_syms:
+                self._trail_plans.pop(sym, None)
+
     def _kelly_cap(self, symbol, qty, side, reason):
         """Shrink a stock opening order by its setup's Kelly multiplier (never grow it).
 
@@ -291,6 +444,9 @@ class Trader:
             if why:
                 return self._blocked(symbol, qty, side, why)
             stop = fitted
+        why = self._or_break_gate(symbol, side, args_reason)
+        if why:
+            return self._blocked(symbol, qty, side, why)
         if learning.KELLY_ENABLED:
             qty, why = self._kelly_cap(symbol, qty, side, args_reason)
             if why:
@@ -386,6 +542,10 @@ class Trader:
         signals = []
         try:
             rows = self.broker.watchlist_snapshot(config.WATCHLIST)
+            self._snapshot_by_symbol = {
+                str(r.get("symbol") or "").upper(): r for r in rows or [] if isinstance(r, dict)
+            }
+            self._benchmark_change_pct = market.benchmark_change(rows)
             snap = market.format_snapshot(rows)
             signals = market.rank_signals(rows)
             for sig in signals:
@@ -462,12 +622,14 @@ class Trader:
 
     # ---- one agent cycle ------------------------------------------------
     def cycle(self, clock):
+        self._cycle_now = clock.get("_now_dt") or clock.get("now")
         acct = self._account()
         if self.risk.check_daily_loss(acct):
             log("halted", why=self.risk.halted_reason)
             self._flatten_equities("daily loss limit")
             return
 
+        self._manage_or_break_trails()
         self._opened_this_cycle = False
         self._last_decline = ""
         snap, news, stops, signals = self._context(acct)
@@ -570,6 +732,7 @@ class Trader:
 
         Test doubles that only implement close_all still flatten the whole book.
         """
+        self._trail_plans.clear()
         try:
             before = [p for p in (self.broker.positions() or []) if not config.is_crypto_position(p)]
         except Exception:

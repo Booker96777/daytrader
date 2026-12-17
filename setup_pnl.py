@@ -10,6 +10,7 @@ historical setup are scored the same way.
 """
 import json
 import os
+import re
 import threading
 from datetime import datetime, timezone
 
@@ -21,7 +22,14 @@ _SETUPS = (
     "continuation", "ema_cross", "gap_fade", "gap_go", "or_break",
     "momentum", "vwap",
 )
+_SPECIFIC_SETUPS = tuple(name for name in _SETUPS if name != "vwap")
 _PHRASES = (
+    ("opening-range breakout continuation", "continuation"),
+    ("opening range breakout continuation", "continuation"),
+    ("opening-range breakdown continuation", "continuation"),
+    ("opening range breakdown continuation", "continuation"),
+    ("breakout continuation", "continuation"),
+    ("breakdown continuation", "continuation"),
     ("opening range", "or_break"),
     ("opening-range", "or_break"),
     ("failed break", "failed_break"),
@@ -41,10 +49,11 @@ _PHRASES = (
     ("rolling-range", "rolling_range"),
     ("vwap reclaim", "vwap"),
     ("vwap rejection", "vwap"),
-    ("vwap", "vwap"),
     ("momentum", "momentum"),
     ("continuation", "continuation"),
 )
+_OR_BREAK_RE = re.compile(r"\bor[\s_-]+break(?:out|down)?\b")
+_NON_EXIT_STOP_RE = re.compile(r"\b(?:resting|cancel(?:led|ed|ing)?(?:\s+\w+){0,2})\s+stop\b")
 
 _GUARD = threading.Lock()
 _LEDGER = None
@@ -52,18 +61,37 @@ _SUMMARY_MINUTES = 5
 
 
 def canonical_setup(explicit=None, reason=None):
-    """Map a free-text reason or an explicit setup token onto a setup name."""
+    """Map a free-text reason or an explicit setup token onto a setup name.
+
+    Specific setup tokens and phrases (including "OR breakout"/"OR breakdown",
+    gap-and-go, EMA crosses, and explicit "VWAP reclaim"/"VWAP rejection")
+    always take precedence over a bare mention of "vwap" in context text
+    such as "above VWAP" or "stop at VWAP".
+    """
     token = str(explicit or "").strip().lower().replace("-", "_").replace(" ", "_")
     if token in _SETUPS:
         return token
     text = f"{explicit or ''} {reason or ''}".lower()
     folded = text.replace("-", "_")
-    for name in _SETUPS:
-        if name in folded:
-            return name
+    # Collect all specific matches (position, -length, setup) so the earliest
+    # explicit setup mention wins (and longer phrases win ties at the same spot).
+    matches = []
+    for name in _SPECIFIC_SETUPS:
+        idx = folded.find(name)
+        if idx >= 0:
+            matches.append((idx, -len(name), name))
     for phrase, name in _PHRASES:
-        if phrase in text:
-            return name
+        idx = text.find(phrase)
+        if idx >= 0:
+            matches.append((idx, -len(phrase), name))
+    m = _OR_BREAK_RE.search(text)
+    if m is not None:
+        matches.append((m.start(), -(m.end() - m.start()), "or_break"))
+    if matches:
+        matches.sort()
+        return matches[0][2]
+    if "vwap" in text:
+        return "vwap"
     return "unknown"
 
 
@@ -76,9 +104,14 @@ def canonical_exit(reason):
         return "eod"
     if "trail" in text:
         return "trail"
-    if "target" in text:
+    cleaned = _NON_EXIT_STOP_RE.sub("", text)
+    stop_idx = cleaned.find("stop")
+    target_idx = cleaned.find("target")
+    if stop_idx >= 0 and target_idx >= 0:
+        return "stop" if stop_idx < target_idx else "target"
+    if target_idx >= 0:
         return "target"
-    if "stop" in text:
+    if stop_idx >= 0:
         return "stop"
     return "manual"
 
@@ -235,8 +268,12 @@ class SetupLedger:
         os.replace(tmp, self.path)
 
     def record_open(self, *, symbol, asset_class, side, qty, entry, stop=None, target=None,
-                    setup=None, reason="", quality=None, opened_at=None):
-        """Remember the setup on a new lot. Adding to the same side averages the entry."""
+                    setup=None, reason="", quality=None, opened_at=None, replace=False):
+        """Remember the setup on a new lot. Adding to the same side averages the entry.
+
+        Pass replace=True when opening from flat so a stale lot left behind by a
+        broker-side stop cannot leak its old entry, setup, or reason into the new trade.
+        """
         key, klass, symbol = _key(asset_class, symbol)
         side = "short" if str(side).lower() == "short" else "long"
         try:
@@ -247,7 +284,7 @@ class SetupLedger:
         if qty <= 0 or entry <= 0:
             return None
         with self._lock:
-            lot = self.opens.get(key)
+            lot = None if replace else self.opens.get(key)
             if lot and lot.get("side") != side:
                 lot = None
             if lot:
@@ -256,16 +293,20 @@ class SetupLedger:
                 lot["qty"] = total
                 if stop not in (None, ""):
                     lot["stop"] = float(stop)
+                    if lot.get("initial_stop") in (None, ""):
+                        lot["initial_stop"] = float(stop)
                 if target not in (None, ""):
                     lot["target"] = float(target)
             else:
+                stop_val = None if stop in (None, "") else float(stop)
                 lot = {
                     "symbol": symbol,
                     "asset_class": klass,
                     "side": side,
                     "qty": qty,
                     "entry": entry,
-                    "stop": None if stop in (None, "") else float(stop),
+                    "stop": stop_val,
+                    "initial_stop": stop_val,
                     "target": None if target in (None, "") else float(target),
                     "setup": canonical_setup(setup, reason),
                     "quality": quality,
@@ -273,6 +314,23 @@ class SetupLedger:
                     "opened_at": _iso(opened_at),
                 }
             self.opens[key] = lot
+            self.save()
+            return dict(lot)
+
+    def update_stop(self, *, symbol, asset_class, stop):
+        """Update the active stop on an open lot while preserving initial_stop for R."""
+        key, _klass, _symbol = _key(asset_class, symbol)
+        try:
+            stop_val = float(stop)
+        except (TypeError, ValueError):
+            return None
+        with self._lock:
+            lot = self.opens.get(key)
+            if not lot:
+                return None
+            if lot.get("initial_stop") in (None, ""):
+                lot["initial_stop"] = lot.get("stop")
+            lot["stop"] = stop_val
             self.save()
             return dict(lot)
 
@@ -291,7 +349,7 @@ class SetupLedger:
             if lot:
                 side = lot.get("side") or "long"
                 entry = float(lot["entry"])
-                stop = lot.get("stop") if stop in (None, "") else stop
+                stop = (lot.get("initial_stop") if lot.get("initial_stop") not in (None, "") else lot.get("stop")) if stop in (None, "") else stop
                 setup_name = lot.get("setup") or canonical_setup(setup, reason)
                 opened_at = lot.get("opened_at")
                 quality = lot.get("quality")
@@ -496,10 +554,12 @@ def track_stock_order(intent, symbol, qty, side, price, stop, target, reason, he
     """After a stock order is accepted. Opens remember the setup; closes realize it."""
     try:
         if intent == "open":
+            held_qty = abs(float((held or {}).get("qty") or 0))
             note_open(
                 symbol=symbol, asset_class="stock",
                 side="long" if side == "buy" else "short",
                 qty=qty, entry=price, stop=stop, target=target, reason=reason or "",
+                replace=held_qty <= 1e-8,
             )
             return
         if intent != "close":
