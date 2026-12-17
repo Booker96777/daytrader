@@ -59,6 +59,14 @@
   .tag.flatten, .tag.declined, .tag.crypto_flatten, .tag.crypto_stop, .tag.crypto_target, .tag.crypto_trail, .tag.crypto_paused, .tag.crypto_declined { color: var(--amber); }
   .tag.thought, .tag.start, .tag.crypto_start, .tag.crypto_resume { color: var(--dim); }
   .tag.setup_pnl, .tag.setup_pnl_summary { color: var(--blue); }
+  .tag.learning_review, .tag.learning_lessons { color: var(--blue); }
+  .learn { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+  .learn .lcard { border: 1px solid rgba(255,255,255,.08); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+  .learn h3 { margin: 0 0 6px; font-size: 11px; letter-spacing: .08em; color: #7a8a9a; font-weight: 600; }
+  .learn ul { margin: 0; padding-left: 16px; }
+  .learn li { margin: 3px 0; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+  .learn .st { font-size: 10px; padding: 1px 6px; border-radius: 9px; margin-right: 4px; border: 1px solid currentColor; }
+  .learn .st.disabled { color: #ff5c6c; } .learn .st.probe { color: #f5b942; } .learn .st.weak { color: #9aa7b4; }
   .book { font: 600 10px var(--mono); color: var(--amber); letter-spacing: .06em; }
   .limits { color: var(--dim); font-size: 12px; margin-top: 12px; }
   #err { display: none; margin: 12px 16px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 8px; color: var(--red); font-size: 13px; }
@@ -208,6 +216,11 @@
     <div class="recon" id="bookRecon"></div>
   </section>
 
+  <section class="panel wide" id="learnPanel">
+    <h2>WHAT THE BOT LEARNED <span class="c-dim" id="learnMeta"></span></h2>
+    <div class="learn" id="learn"><div class="empty">Waiting for the first closed trades…</div></div>
+  </section>
+
   <section class="panel wide" id="pipePanel">
     <h2><span>PIPELINE</span><span class="c-dim note">a stage lights up when its events arrive in the log</span></h2>
     <div class="pipe" id="pipe"><div class="empty">Waiting for the pipeline…</div></div>
@@ -315,6 +328,47 @@ function pfText(v, count) {
   if (v == null) return count ? "∞" : "—";
   return Number(v).toFixed(2);
 }
+function learnRow(r) {
+  return `${esc(r.key)} <span class="c-dim">${r.trades} trades · ${Number(r.win_rate || 0).toFixed(0)}% win ·</span> <span class="${cls(r.w_expectancy)}">${usd(r.w_expectancy || 0, true)}/trade</span>`;
+}
+function learnList(rows, empty) {
+  if (!rows || !rows.length) return `<div class="c-dim">${empty}</div>`;
+  return "<ul>" + rows.map(r => `<li>${learnRow(r)}</li>`).join("") + "</ul>";
+}
+function renderLearning(L) {
+  const box = $("learn"), meta = $("learnMeta");
+  if (!box) return;
+  if (!L || L.enabled === false) { box.innerHTML = '<div class="empty">Learning is off</div>'; meta.textContent = ""; return; }
+  if (L.error) { box.innerHTML = `<div class="empty">Learning unavailable: ${esc(L.error)}</div>`; return; }
+  const books = L.books || {};
+  const cards = [];
+  for (const name of ["stocks", "crypto"]) {
+    const b = books[name];
+    if (!b) continue;
+    const label = st => name === "crypto"
+      ? ({disabled: "paused", probe: "probe 1/4 size", weak: "1/2 size"}[st] || st)
+      : ({disabled: "skipped in fallback", probe: "probe", weak: "ranked lower"}[st] || st);
+    const gates = (b.gates || []).map(g => `<li><span class="st ${esc(g.status)}">${esc(label(g.status))}</span>${esc(g.scope)} <span class="c-dim">${esc(g.reason)}</span></li>`).join("");
+    cards.push(`<div class="lcard"><h3>${name.toUpperCase()} · ${b.trades} trades · ${Number(b.win_rate || 0).toFixed(0)}% win · <span class="${cls(b.w_expectancy)}">${usd(b.w_expectancy || 0, true)}/trade</span></h3>
+      <h3>WORKING</h3>${learnList(b.top_setups, "No setup has an edge yet")}
+      <h3 style="margin-top:8px">NOT WORKING</h3>${learnList(b.bottom_setups, "No losing setup yet")}
+      <h3 style="margin-top:8px">ADAPTING</h3>${gates ? "<ul>" + gates + "</ul>" : '<div class="c-dim">Nothing paused or sized down</div>'}</div>`);
+  }
+  const lessons = (L.lessons || []).map(l => `<li>${esc(l.text)} <span class="c-dim">(${esc(l.symbol)} ${esc(l.setup)}, ${usd(l.pnl || 0, true)})</span></li>`).join("");
+  const rev = L.last_review;
+  let revHtml = '<div class="c-dim">First nightly review runs after the 4:20 PM ET close.</div>';
+  if (rev) {
+    revHtml = `<div class="c-dim">${esc(rev.date)}</div><ul>` + (rev.results || []).map(x => `<li><b>${esc(x.mode)}</b>: ${x.accepted ? "changed" : "kept"} · ${esc(x.why || "")}</li>`).join("") + "</ul>";
+  }
+  const tuned = Object.entries(L.tuned || {}).flatMap(([m, kv]) => Object.entries(kv || {}).map(([k, v]) => `${m} ${k}=${v}`));
+  cards.push(`<div class="lcard"><h3>LATEST LESSONS</h3>${lessons ? "<ul>" + lessons + "</ul>" : '<div class="c-dim">Lessons appear after the next closed trades.</div>'}
+    <h3 style="margin-top:8px">NIGHTLY REVIEW</h3>${revHtml}
+    ${tuned.length ? `<div class="c-dim" style="margin-top:6px">Active tweaks: ${esc(tuned.join(", "))}</div>` : ""}</div>`);
+  box.innerHTML = cards.join("");
+  const r = L.rules || {};
+  meta.textContent = `pauses after ${r.min_trades}+ losing trades · probe after ${r.cooldown_hours}h · size can only go down`;
+}
+
 function renderSetupPnl(block) {
   const box = $("setupPnl"), overall = $("setupOverall");
   const rows = (block && block.by_setup) || [];
@@ -693,6 +747,8 @@ function bodyFor(e) {
     const r = e.r == null ? "" : ` ${Number(e.r).toFixed(2)}R`;
     return `${e.asset_class || ""} ${e.setup || ""} ${e.side || ""} ${e.symbol || ""} ${e.reason || ""} ${usd(e.pnl || 0, true)}${r}`;
   }
+  if (e.type === "learning_review") return `${esc(e.mode)} review: ${e.accepted ? "changed" : "kept"} · ${esc(e.why || "")}`;
+  if (e.type === "learning_lessons") return `learned ${e.added} new lesson(s) from ${e.reviewed} trade(s)`;
   if (e.type === "setup_pnl_summary") return `${e.trades} trades · win ${Number(e.win_rate || 0).toFixed(0)}% · net ${usd(e.net_pnl || 0, true)} · ${e.setups} setups`;
   return e.text || e.why || e.error || "";
 }
@@ -850,6 +906,7 @@ async function refresh() {
       <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl || 0, true)} (${Number(p.unrealized_pnl_pct || 0).toFixed(1)}%)</td></tr>`).join("") + `</table>` : "No crypto open";
 
   renderSetupPnl(s.setup_pnl);
+  try { renderLearning(s.learning); } catch (e) { console.error(e); }
   renderBooks(s.books);
 
   const tr = (s.stats && s.stats.trades) || [];

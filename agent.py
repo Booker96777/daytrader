@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import config
+import learning
 import llm
 import market
 import virtual_books
@@ -400,8 +401,14 @@ class Trader:
     def _take_best(self, signals, reduced):
         held = {p["symbol"] for p in self.broker.positions() if abs(signed_qty(p)) > 0}
         tried = set()
-        for sig in sorted(signals, key=lambda s: s["score"], reverse=True):
+        ordered = sorted(signals, key=lambda s: s["score"], reverse=True)
+        # Learning re-orders by track record and skips clearly losing combos.
+        # It never raises the size: shares_for and the risk checks are unchanged.
+        ordered = learning.rank(ordered, "stocks")
+        for sig in ordered:
             if sig["symbol"] in held or sig["symbol"] in tried:
+                continue
+            if learning.gate("stocks", sig.get("setup"), sig["symbol"])["status"] == "disabled":
                 continue
             tried.add(sig["symbol"])
             factor = sig["size_factor"]
@@ -436,12 +443,15 @@ class Trader:
         snap, news, stops, signals = self._context(acct)
         history = "\n".join(f"- {s}" for s in self.recent[-5:]) or "- (first cycle today)"
         ranked = market.format_signals(signals[:12])
+        learned = learning.prompt_block("stocks")
+        learned = f"{learned}\n\n" if learned else ""
         user_msg = (
             f"Time: {clock['now']}. Market closes {clock['next_close']}.\n"
             f"New opens today: {self.risk.trades_today}/{config.MAX_TRADES_PER_DAY}.\n"
             f"Your recent cycles:\n{history}\n\nYour notes from last cycle:\n{self.notes}\n\n"
             f"Stops recorded this session:\n{stops}\n\n"
             f"Watchlist snapshot (all {len(config.WATCHLIST)} symbols, one batched pull):\n{snap}\n\n"
+            f"{learned}"
             f"Ranked signals, best first. Take the top one you are not already in:\n{ranked}\n\n"
             f"Headlines:\n{news}\n\n"
             "Default is yes. Place the order, or decline with the risk rule that blocks every signal."

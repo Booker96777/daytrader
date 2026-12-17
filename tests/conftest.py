@@ -4,3 +4,9 @@ import tempfile
 
 _TMP = tempfile.mkdtemp(prefix="daytrader-books-")
 os.environ.setdefault("VIRTUAL_BOOKS_FILE", os.path.join(_TMP, "virtual_books.json"))
+# Learning reads the ledger and the books. Keep it off for the older suites so
+# their fixtures are not re-ranked by whatever trades the repo ledger holds;
+# tests/test_learning.py turns it on explicitly.
+os.environ.setdefault("LEARNING_ENABLED", "0")
+os.environ.setdefault("LESSONS_FILE", os.path.join(_TMP, "lessons.json"))
+os.environ.setdefault("LEARNING_FILE", os.path.join(_TMP, "learning.json"))

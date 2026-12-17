@@ -1348,22 +1348,26 @@ class DashboardTests(unittest.TestCase):
         started = []
         with patch.object(dashboard, "run_agent", lambda: started.append("equities")), \
                 patch.object(dashboard, "run_crypto", lambda: started.append("crypto")), \
+                patch.object(dashboard, "run_learning", lambda: started.append("learning")), \
+                patch("learning.ENABLED", True), \
                 patch("config.CRYPTO_ENABLED", True):
             threads = dashboard.start_background()
             for thread in threads:
                 thread.join(2)
-        self.assertEqual(sorted(thread.name for thread in threads), ["crypto", "equities"])
-        self.assertEqual(sorted(started), ["crypto", "equities"])
+        self.assertEqual(sorted(thread.name for thread in threads), ["crypto", "equities", "learning"])
+        self.assertEqual(sorted(started), ["crypto", "equities", "learning"])
 
         started.clear()
         with patch.object(dashboard, "run_agent", lambda: started.append("equities")), \
                 patch.object(dashboard, "run_crypto", lambda: started.append("crypto")), \
+                patch.object(dashboard, "run_learning", lambda: started.append("learning")), \
+                patch("learning.ENABLED", True), \
                 patch("config.CRYPTO_ENABLED", False):
             threads = dashboard.start_background()
             for thread in threads:
                 thread.join(2)
-        self.assertEqual([thread.name for thread in threads], ["equities"])
-        self.assertEqual(started, ["equities"])
+        self.assertEqual([thread.name for thread in threads], ["equities", "learning"])
+        self.assertEqual(started, ["equities", "learning"])
 
 
 class FeeAwareTests(unittest.TestCase):
