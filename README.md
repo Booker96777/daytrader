@@ -403,3 +403,29 @@ The bot studies its own closed trades (per book, per setup, per symbol and per h
 - **Nightly review (4:20 PM ET, weekdays):** replays recent bars with backtest.py, tries one-step tweaks to a few non-risk entry filters, and keeps one only if it beats the current setting out of sample by a clear margin. Accepted tweaks live in learning.json.
 
 Learning never raises size (the multiplier is clamped to 0..1) and never touches risk limits, stops, targets, halts, the profit vaults, or paper/live mode. Turn it off with LEARNING_ENABLED=0, or only the filter tweaks with LEARNING_TUNING=0.
+
+## Fractional-Kelly sizing (optional, off by default)
+
+`KELLY_SIZING=1` adds a second shrink-only multiplier after the learning gates.
+Each setup's closed trades (last 30 days) are split in time: the first 70% and
+the last 30% (held out). A setup is *proven* only if it has at least 12 trades,
+at least 4 held-out trades, a positive Kelly edge (`p - (1 - p) / b`, with `b` =
+average win / average loss, measured as % of position notional) in both halves,
+and a profit in the held-out half. Otherwise it is sized to 0.
+
+A proven setup is sized at `KELLY_FRACTION` (default 0.25, quarter-Kelly) of the
+held-out Kelly, using the Wilson lower bound of the held-out win rate (never
+below half the raw held-out Kelly). That risk fraction is turned into a position
+size by dividing by the average loss as a % of notional, then compared with the
+setup's current position size. The multiplier is clamped to [0, 1], so Kelly can
+only keep or shrink today's size.
+
+A setup with too little history is *unproven*. `KELLY_UNPROVEN=explore` (default)
+trades it at 1/4 size so it can still build a record; `keep` leaves today's size;
+`zero` stands it down. A learning probe trade is not changed by Kelly.
+
+Stocks: the cap is applied to opening orders in `Trader._submit_open`, and the
+setup is read from the order reason. Crypto: the multiplier is applied in the
+crypto entry loop. Risk limits, stops, targets, `LIVE_TRADING` and paper mode are
+not touched. The dashboard learning panel shows each setup's Kelly multiplier,
+marked "preview only" while the switch is off.

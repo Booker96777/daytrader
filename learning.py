@@ -18,6 +18,7 @@ Every public entry point swallows its own errors and falls back to the old
 static behaviour, so a learning bug can never stop the bot from trading.
 """
 import json
+import math
 import os
 import re
 import threading
@@ -166,6 +167,19 @@ def _book_of(asset_class):
     return "crypto" if str(asset_class or "").lower() == "crypto" else "stocks"
 
 
+def _pos_num(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _notional(qty, price):
+    q, p = _pos_num(qty), _pos_num(price)
+    return abs(q * p) if q and p else None
+
+
 def from_ledger(trades):
     out = []
     for t in trades or []:
@@ -178,7 +192,8 @@ def from_ledger(trades):
             continue
         out.append({"book": _book_of(t.get("asset_class")), "setup": t.get("setup") or "unknown",
                     "symbol": str(t.get("symbol") or "").upper(), "pnl": pnl, "ts": ts,
-                    "side": t.get("side") or "long", "exit_reason": t.get("exit_reason")})
+                    "side": t.get("side") or "long", "exit_reason": t.get("exit_reason"),
+                    "notional": _notional(t.get("qty"), t.get("entry")), "equity": None})
     return out
 
 
@@ -197,7 +212,9 @@ def from_markers(markers, book):
             continue
         exits.append({"book": book, "setup": m.get("setup") or "unknown",
                       "symbol": str(m.get("symbol") or "").upper(), "pnl": pnl, "ts": ts,
-                      "side": m.get("side"), "exit_reason": m.get("reason")})
+                      "side": m.get("side"), "exit_reason": m.get("reason"),
+                      "notional": _notional(m.get("qty"), m.get("price")),
+                      "equity": _pos_num(m.get("equity"))})
     exits.sort(key=lambda t: t["ts"])
     merged = []
     for t in exits:
@@ -206,6 +223,11 @@ def from_markers(markers, book):
                 and (t["ts"] - last["ts"]).total_seconds() <= MERGE_SECONDS):
             last["pnl"] += t["pnl"]
             last["ts"] = t["ts"]
+            if last.get("notional") is None or t.get("notional") is None:
+                last["notional"] = None
+            else:
+                last["notional"] += t["notional"]
+            last["equity"] = t.get("equity") or last.get("equity")
         else:
             merged.append(dict(t))
     return merged
@@ -873,6 +895,205 @@ def run_loop(client_factory=None, sleep=time.sleep, interval=300):
         sleep(interval)
 
 
+# ---- fractional-Kelly sizing ---------------------------------------------
+# Kelly is used only as a shrink-only multiplier on the size the risk code and
+# the learning gates already allow. It is clamped to [0, 1], so it can never
+# raise a position above the current size or past any risk limit.
+#
+# For a setup's closed trades (returns measured as % of the position's notional,
+# so trades of different sizes compare fairly):
+#   p  = win rate, shrunk toward 0 with a Wilson lower bound (z = KELLY_Z)
+#   b  = average win / average loss (payoff ratio)
+#   f* = p - (1 - p) / b            full Kelly, as a fraction of the stake at risk
+#   position fraction of equity = KELLY_FRACTION * f* / average loss (% of notional)
+#   multiplier = position fraction / the setup's current median position fraction
+# Because stops are tight, quarter-Kelly usually asks for far more than the
+# current size, so a proven setup keeps 1.0x. A setup whose proven edge is not
+# positive is sized to 0.
+#
+# "Proven" = out of sample. Each setup's trades are split in time: the first
+# 70% pick the verdict, the last 30% (held out) must agree. Both halves need a
+# positive Kelly, and the held-out half must have made money. The shrunk win
+# rate then sets the size of a proven setup.
+KELLY_ENABLED = _flag("KELLY_SIZING", False)
+KELLY_FRACTION = min(max(_float("KELLY_FRACTION", 0.25), 0.0), 1.0)
+KELLY_Z = _float("KELLY_Z", 1.0)
+KELLY_MIN_TRADES = int(_float("KELLY_MIN_TRADES", 12))    # per setup, before judging
+KELLY_MIN_HELDOUT = int(_float("KELLY_MIN_HELDOUT", 4))   # held-out trades needed
+KELLY_SPLIT = 0.7
+KELLY_EXPLORE = min(max(_float("KELLY_EXPLORE_FACTOR", 0.25), 0.0), 1.0)
+# What an unproven setup does: "explore" trades it small so it can still earn a
+# track record, "keep" leaves today's size, "zero" stands it down completely.
+KELLY_UNPROVEN = (os.getenv("KELLY_UNPROVEN") or "explore").strip().lower()
+if KELLY_UNPROVEN not in ("explore", "keep", "zero"):
+    KELLY_UNPROVEN = "explore"
+
+
+def _ret(t):
+    """Trade result as a fraction of its notional; None when size is unknown."""
+    n = t.get("notional")
+    if not n:
+        return None
+    return float(t["pnl"]) / float(n)
+
+
+def wilson_lower(wins, n, z=None):
+    """Lower end of the Wilson interval for a win rate. Shrinks small samples toward 0."""
+    z = KELLY_Z if z is None else z
+    if n <= 0:
+        return 0.0
+    p = wins / n
+    denom = 1 + z * z / n
+    centre = p + z * z / (2 * n)
+    margin = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    return max(0.0, (centre - margin) / denom)
+
+
+def kelly_stats(trades, z=None):
+    """Win rate, shrunk win rate, payoff ratio and Kelly fraction for a trade list."""
+    rets = []
+    for t in trades or []:
+        r = _ret(t)
+        rets.append(r if r is not None else float(t["pnl"]))
+    n = len(rets)
+    wins = [r for r in rets if r > 0]
+    losses = [-r for r in rets if r <= 0]
+    out = {"trades": n, "wins": len(wins), "win_rate": (len(wins) / n) if n else 0.0,
+           "p_low": wilson_lower(len(wins), n, z), "payoff": None,
+           "avg_loss": (sum(losses) / len(losses)) if losses else 0.0,
+           "kelly": 0.0, "kelly_low": 0.0, "net": sum(float(t["pnl"]) for t in trades or [])}
+    if not n:
+        return out
+    if not losses:
+        # No losing trade yet: payoff is unbounded, Kelly is the shrunk win rate.
+        out["kelly"], out["kelly_low"] = out["win_rate"], out["p_low"]
+        return out
+    if not wins:
+        out["payoff"], out["kelly"], out["kelly_low"] = 0.0, -1.0, -1.0
+        return out
+    b = (sum(wins) / len(wins)) / (sum(losses) / len(losses))
+    out["payoff"] = b
+    p, pl = out["win_rate"], out["p_low"]
+    out["kelly"] = p - (1 - p) / b
+    out["kelly_low"] = pl - (1 - pl) / b
+    return out
+
+
+def _median(values):
+    vals = sorted(v for v in values if v)
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+
+
+def _default_position(book):
+    pct = config.CRYPTO_MAX_POSITION_PCT if book == "crypto" else config.MAX_POSITION_PCT
+    return float(pct) / 100.0
+
+
+def kelly_verdict(trades, book="stocks", z=None):
+    """Kelly size verdict for one setup. multiplier is always in [0, 1]."""
+    items = sorted(trades or [], key=lambda t: t["ts"])
+    n = len(items)
+    full = kelly_stats(items, z)
+    base = {"trades": n, "win_rate": round(full["win_rate"] * 100, 1),
+            "p_low": round(full["p_low"] * 100, 1),
+            "payoff": None if full["payoff"] is None else round(full["payoff"], 2),
+            "kelly": round(full["kelly"], 3), "kelly_low": round(full["kelly_low"], 3)}
+    unproven = {"explore": KELLY_EXPLORE, "keep": 1.0, "zero": 0.0}[KELLY_UNPROVEN]
+    if n < KELLY_MIN_TRADES:
+        return {**base, "status": "unproven", "multiplier": unproven,
+                "reason": f"{n} trades, need {KELLY_MIN_TRADES} to judge"}
+    cut = int(round(n * KELLY_SPLIT))
+    ins, held = items[:cut], items[cut:]
+    if len(held) < KELLY_MIN_HELDOUT:
+        return {**base, "status": "unproven", "multiplier": unproven,
+                "reason": f"only {len(held)} held-out trades, need {KELLY_MIN_HELDOUT}"}
+    si, so = kelly_stats(ins, z), kelly_stats(held, z)
+    base.update(in_kelly_low=round(si["kelly_low"], 3), oos_trades=len(held),
+                oos_win_rate=round(so["win_rate"] * 100, 1),
+                oos_payoff=None if so["payoff"] is None else round(so["payoff"], 2),
+                oos_kelly_low=round(so["kelly_low"], 3), oos_net=round(so["net"], 2))
+    fails = []
+    # Proof uses the plain Kelly sign on each half plus held-out profit. The
+    # shrunk (lower-bound) win rate is used for the size, not for the yes/no:
+    # on a 4-9 trade held-out slice it is too noisy and would stand down a
+    # setup that is still making money.
+    if si["kelly"] <= 0:
+        fails.append("in-sample edge not positive")
+    if so["kelly"] <= 0:
+        fails.append("held-out edge not positive")
+    if so["net"] <= 0:
+        fails.append("held-out trades lost money")
+    if fails:
+        return {**base, "status": "no_edge", "multiplier": 0.0, "reason": "; ".join(fails)}
+    # Proven out of sample. Size from quarter-Kelly of the held-out win rate
+    # and payoff, capped at today's size. Small-sample shrinkage: the held-out
+    # win rate is replaced by its Wilson lower bound, but never cut below half
+    # the raw held-out Kelly, so a setup that made money out of sample is
+    # trimmed, not switched off, by a noisy 5-9 trade slice.
+    b = so["payoff"]
+    if b is None:
+        k_shrunk = so["p_low"]          # no held-out loss yet
+    elif b <= 0:
+        k_shrunk = 0.0
+    else:
+        k_shrunk = so["p_low"] - (1 - so["p_low"]) / b
+    k_used = max(k_shrunk, 0.5 * so["kelly"], 0.0)
+    f = KELLY_FRACTION * k_used
+    avg_loss = so["avg_loss"] or full["avg_loss"]
+    current = _median([(t.get("notional") or 0) / t["equity"] for t in items if t.get("equity")]
+                      ) or _default_position(book)
+    if avg_loss > 0 and all(_ret(t) is not None for t in held):
+        target = f / avg_loss
+        mult = target / current if current > 0 else 1.0
+    else:
+        mult = 1.0  # sizes unknown: cannot compare, so keep today's size
+    mult = clamp_factor(mult)
+    status = "proven"
+    return {**base, "status": status, "multiplier": round(mult, 3),
+            "shrunk_kelly": round(k_shrunk, 3), "kelly_used": round(k_used, 3),
+            "kelly_position_pct": round(f / avg_loss * 100, 1) if avg_loss > 0 else None,
+            "current_position_pct": round(current * 100, 1),
+            "reason": f"held-out edge positive; {KELLY_FRACTION:g}-Kelly"}
+
+
+def kelly_for(book, setup, now=None):
+    """Live Kelly verdict for a setup. Any failure leaves today's size (1.0)."""
+    neutral = {"setup": setup, "status": "off", "multiplier": 1.0, "reason": "Kelly sizing off"}
+    if not KELLY_ENABLED:
+        return neutral
+    try:
+        snap = snapshot()
+        items = [t for t in snap["trades"].get(book) or [] if t["setup"] == setup]
+        return {"setup": setup, **kelly_verdict(items, book)}
+    except Exception:
+        return {**neutral, "reason": "Kelly unavailable"}
+
+
+def kelly_factor(book, setup, gate_status=None, now=None):
+    """Multiplier in [0, 1] to apply after the learning gates.
+
+    A learning probe (a paused setup's small re-test) is left alone so a setup
+    can still prove itself again.
+    """
+    if not KELLY_ENABLED:
+        return 1.0
+    if gate_status == "probe":
+        return 1.0
+    return clamp_factor(kelly_for(book, setup, now).get("multiplier", 1.0))
+
+
+def kelly_table(book, trades):
+    setups = sorted({t["setup"] for t in trades or []})
+    rows = []
+    for setup in setups:
+        v = kelly_verdict([t for t in trades if t["setup"] == setup], book)
+        rows.append({"setup": setup, **v})
+    return rows
+
+
 # ---- dashboard -------------------------------------------------------------
 def _public_rows(rows, n, worst=False):
     rows = [r for r in rows if r["trades"] >= 2]
@@ -884,6 +1105,17 @@ def _public_rows(rows, n, worst=False):
             "profit_factor", "streak")
     return [{k: (round(r[k], 2) if isinstance(r[k], float) else r[k]) for k in keep}
             for r in rows[:n]]
+
+
+def kelly_public(snap):
+    """Per-setup Kelly verdicts for the dashboard, shown even while Kelly is off."""
+    try:
+        books = {b: kelly_table(b, (snap["trades"] or {}).get(b) or []) for b in BOOKS}
+    except Exception as exc:
+        return {"enabled": KELLY_ENABLED, "error": str(exc)}
+    return {"enabled": KELLY_ENABLED, "fraction": KELLY_FRACTION,
+            "unproven": KELLY_UNPROVEN, "explore_factor": KELLY_EXPLORE,
+            "min_trades": KELLY_MIN_TRADES, "books": books}
 
 
 def public_state():
@@ -918,6 +1150,7 @@ def public_state():
             "lessons": recent_lessons(None, 6),
             "tuned": state.get("tuned") or {},
             "last_review": reviews[-1] if reviews else None,
+            "kelly": kelly_public(snap),
         }
     except Exception as exc:
         return {"enabled": True, "error": str(exc)}

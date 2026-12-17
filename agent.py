@@ -174,7 +174,8 @@ class Trader:
             outcome = self._submit_close_order(symbol, qty, side, held, stop, acct, pos, asset)
         else:
             try:
-                outcome = self._submit_open(symbol, qty, side, stop, acct, pos, asset)
+                outcome = self._submit_open(symbol, qty, side, stop, acct, pos, asset,
+                                            args_reason=args.get("reason"))
             except Exception as e:
                 log("error", error=f"{symbol} {side} {qty}: {e}")
                 return {"error": str(e)}
@@ -250,7 +251,32 @@ class Trader:
             return {"error": str(e)}
         return {"ok": True, "result": result, "stop": stop, "price": price, "intent": "close"}
 
-    def _submit_open(self, symbol, qty, side, stop, acct, pos, asset):
+    def _kelly_cap(self, symbol, qty, side, reason):
+        """Shrink a stock opening order by its setup's Kelly multiplier (never grow it).
+
+        Returns (qty, block_reason). Any failure leaves the order as it was.
+        """
+        try:
+            from setup_pnl import canonical_setup
+            setup = canonical_setup(None, reason or "")
+            gate_status = learning.gate("stocks", setup, symbol).get("status")
+            k = learning.kelly_factor("stocks", setup, gate_status)
+            if k >= 1:
+                return qty, None
+            if k <= 0:
+                return qty, f"Kelly sizing: {setup} has no proven out-of-sample edge, standing down."
+            capped = int(float(qty) * k)
+            if capped < 1:
+                return qty, f"Kelly sizing: {setup} at {k:g}x rounds below 1 share."
+            if capped < float(qty):
+                log("kelly_resize", symbol=symbol, setup=setup, requested=qty, qty=capped,
+                    multiplier=k)
+            return capped, None
+        except Exception as e:
+            log("error", error=f"Kelly sizing skipped for {symbol}: {e}")
+            return qty, None
+
+    def _submit_open(self, symbol, qty, side, stop, acct, pos, asset, args_reason=None):
         """Open only after the stop is on the safe side of a fresh quote.
 
         Account and asset lookups happen before the quote so the check is as
@@ -265,6 +291,10 @@ class Trader:
             if why:
                 return self._blocked(symbol, qty, side, why)
             stop = fitted
+        if learning.KELLY_ENABLED:
+            qty, why = self._kelly_cap(symbol, qty, side, args_reason)
+            if why:
+                return self._blocked(symbol, qty, side, why)
         reason = self.risk.check_order(symbol, qty, side, price, acct, pos, stop=stop, asset=asset)
         if reason:
             return self._blocked(symbol, qty, side, reason)
