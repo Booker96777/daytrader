@@ -385,6 +385,13 @@ class CryptoTrader:
             # The learned multiplier is clamped to [0, 1]: it can only shrink the
             # size crypto_qty_for allows, never raise it.
             factor = float(sig.get("size_factor") or 1) * learning.clamp_factor(learned["factor"])
+            # Fractional Kelly, applied after the learning gates. Also clamped to
+            # [0, 1]; with KELLY_SIZING unset it is always 1 (no change).
+            kelly = learning.kelly_factor("crypto", sig.get("setup"), learned["status"], now)
+            if kelly <= 0:
+                blocked.append(f"{sym} {sig.get('setup')} stood down by Kelly (no proven edge)")
+                continue
+            factor *= kelly
             day_pnl = self.risk.current_pnl(book)
             budget = spendable_usd(account, reserved)
             qty = crypto_qty_for(

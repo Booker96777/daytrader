@@ -335,6 +335,13 @@ function learnList(rows, empty) {
   if (!rows || !rows.length) return `<div class="c-dim">${empty}</div>`;
   return "<ul>" + rows.map(r => `<li>${learnRow(r)}</li>`).join("") + "</ul>";
 }
+function kellyHtml(K, name) {
+  if (!K || K.error || !K.books || !(K.books[name] || []).length) return "";
+  const word = {proven: "proven", no_edge: "no edge, stand down", unproven: "not proven yet"};
+  const rows = K.books[name].map(r => `<li><span class="st ${esc(r.status)}">${esc(word[r.status] || r.status)}</span>${esc(r.setup)} <b>${Math.round(Number(r.multiplier || 0) * 100)}%</b> of current size <span class="c-dim">${esc(r.reason)}</span></li>`).join("");
+  return `<h3 style="margin-top:8px">KELLY SIZE ${K.enabled ? "(on)" : "(off, preview only)"} &middot; ${esc(K.fraction)}-Kelly</h3><ul>${rows}</ul>`;
+}
+
 function renderLearning(L) {
   const box = $("learn"), meta = $("learnMeta");
   if (!box) return;
@@ -352,7 +359,8 @@ function renderLearning(L) {
     cards.push(`<div class="lcard"><h3>${name.toUpperCase()} · ${b.trades} trades · ${Number(b.win_rate || 0).toFixed(0)}% win · <span class="${cls(b.w_expectancy)}">${usd(b.w_expectancy || 0, true)}/trade</span></h3>
       <h3>WORKING</h3>${learnList(b.top_setups, "No setup has an edge yet")}
       <h3 style="margin-top:8px">NOT WORKING</h3>${learnList(b.bottom_setups, "No losing setup yet")}
-      <h3 style="margin-top:8px">ADAPTING</h3>${gates ? "<ul>" + gates + "</ul>" : '<div class="c-dim">Nothing paused or sized down</div>'}</div>`);
+      <h3 style="margin-top:8px">ADAPTING</h3>${gates ? "<ul>" + gates + "</ul>" : '<div class="c-dim">Nothing paused or sized down</div>'}
+      ${kellyHtml(L.kelly, name)}</div>`);
   }
   const lessons = (L.lessons || []).map(l => `<li>${esc(l.text)} <span class="c-dim">(${esc(l.symbol)} ${esc(l.setup)}, ${usd(l.pnl || 0, true)})</span></li>`).join("");
   const rev = L.last_review;
