@@ -244,6 +244,24 @@ def resolve_settings(env=None):
     signals = dict(profile["signals"])
     signals["opening_range_minutes"] = _pick(
         env, "OPENING_RANGE_MINUTES", profile["opening_range_minutes"], int)
+    raw_cutoff = env.get("OR_BREAK_CUTOFF")
+    if raw_cutoff is not None and str(raw_cutoff).strip().lower() in ("none", "off", "0", "false"):
+        or_break_cutoff = None
+    else:
+        or_break_cutoff = as_clock_time(_pick(env, "OR_BREAK_CUTOFF", "12:00", as_clock_time))
+    or_break_trail = _flag(env, "OR_BREAK_TRAIL", True)
+    or_break_trail_arm_r = _pick(env, "OR_BREAK_TRAIL_ARM_R", 1.5, float)
+    or_break_trail_offset_r = _pick(env, "OR_BREAK_TRAIL_OFFSET_R", 1.0, float)
+    or_short_confirm_bars = max(1, _pick(env, "OR_SHORT_CONFIRM_BARS", 2, int))
+    or_short_require_rw = _flag(env, "OR_SHORT_REQUIRE_RW", True)
+    or_short_min_rw_pct = _pick(env, "OR_SHORT_MIN_RW_PCT", 0.0, float)
+    signals["or_break_cutoff"] = or_break_cutoff
+    signals["or_break_trail"] = or_break_trail
+    signals["or_break_trail_arm_r"] = or_break_trail_arm_r
+    signals["or_break_trail_offset_r"] = or_break_trail_offset_r
+    signals["or_short_confirm_bars"] = or_short_confirm_bars
+    signals["or_short_require_rw"] = or_short_require_rw
+    signals["or_short_min_rw_pct"] = or_short_min_rw_pct
     # Equity limits stay on the aggression profile. Crypto does not inherit
     # them: a 25% stock slot and a 1-minute near-miss book are what shredded
     # the crypto account. CRYPTO_* variables are the only crypto overrides.
@@ -270,6 +288,13 @@ def resolve_settings(env=None):
         "reenter_when_flat": profile["reenter_when_flat"],
         "fallback_size_factor": profile["fallback_size_factor"],
         "fallback_time": as_clock_time(_pick(env, "FALLBACK_TIME", "10:30", as_clock_time)),
+        "or_break_cutoff": or_break_cutoff,
+        "or_break_trail": or_break_trail,
+        "or_break_trail_arm_r": or_break_trail_arm_r,
+        "or_break_trail_offset_r": or_break_trail_offset_r,
+        "or_short_confirm_bars": or_short_confirm_bars,
+        "or_short_require_rw": or_short_require_rw,
+        "or_short_min_rw_pct": or_short_min_rw_pct,
         "signals": signals,
         "crypto_enabled": _flag(env, "CRYPTO_ENABLED", True),
         # One minute so open stops are checked often. Signals use CRYPTO_BAR_MINUTES.
@@ -339,6 +364,13 @@ FALLBACK = _S["fallback"]
 REENTER_WHEN_FLAT = _S["reenter_when_flat"]
 FALLBACK_SIZE_FACTOR = _S["fallback_size_factor"]
 FALLBACK_TIME = _S["fallback_time"]
+OR_BREAK_CUTOFF = _S["or_break_cutoff"]
+OR_BREAK_TRAIL = _S["or_break_trail"]
+OR_BREAK_TRAIL_ARM_R = _S["or_break_trail_arm_r"]
+OR_BREAK_TRAIL_OFFSET_R = _S["or_break_trail_offset_r"]
+OR_SHORT_CONFIRM_BARS = _S["or_short_confirm_bars"]
+OR_SHORT_REQUIRE_RW = _S["or_short_require_rw"]
+OR_SHORT_MIN_RW_PCT = _S["or_short_min_rw_pct"]
 
 # --- Hard risk limits (enforced in code, the agent cannot override) -----
 MAX_POSITION_PCT = _S["max_position_pct"]

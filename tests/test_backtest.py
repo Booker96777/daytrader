@@ -27,6 +27,7 @@ STOCK = {
     "allow_near": False, "near_pct": 0.1, "near_size": 0.5, "momentum_bars": 30,
     "min_rvol": 0, "min_rvol_near": 0, "opening_range_minutes": 5,
     "extension_full": 50, "extension_near": 50, "gap_min_pct": 50, "gap_window_minutes": 1,
+    "or_short_confirm_bars": 1,
 }
 ZERO = {
     "stock_commission_per_share": 0, "stock_slippage_pct": 0,
@@ -395,7 +396,8 @@ class LoaderTests(unittest.TestCase):
             json_path = os.path.join(tmp, "out.json")
             csv_path = os.path.join(tmp, "out.csv")
             payload = {"SPY": []}
-            for row in stock_target_bars():
+            rows = stock_target_bars() + [bar(at(9, 38), 108, 108.5, 105, 106)]
+            for row in rows:
                 item = dict(row)
                 item["t"] = row["t"].isoformat()
                 payload["SPY"].append(item)

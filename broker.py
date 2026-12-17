@@ -7,6 +7,7 @@ Protective stops are a GTC stop-limit plus a software check every crypto cycle.
 """
 import json
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from urllib.parse import quote
@@ -488,15 +489,23 @@ class Broker:
         qs = self.quotes(symbols)
         when = now or datetime.now(timezone.utc)
         rows = []
+        bars_by_sym = {}
         for s in symbols:
             bars = [self._level_bar(b) for b in raw.get(s, [])]
+            bars_by_sym[s] = bars
             info = market.summarize(bars, qs.get(s), now=when,
                                     opening_range_minutes=config.OPENING_RANGE_MINUTES)
             info["symbol"] = s
             info["shortable"] = self._easy_to_short(s)
-            info["signals"] = market.signals_for(
-                s, bars, info, _stock_signal_params(), now=when)
             rows.append(info)
+        bench = market.benchmark_change(rows)
+        sig_params = _stock_signal_params()
+        for info in rows:
+            s = info["symbol"]
+            info["benchmark_change_pct"] = bench
+            info["signals"] = market.signals_for(
+                s, bars_by_sym[s], info, sig_params, now=when,
+                benchmark_change_pct=bench)
         return rows
 
     def _easy_to_short(self, symbol):
@@ -565,6 +574,25 @@ class Broker:
         """Re-arm a stop after a partial exit cancelled the original one."""
         with _MUTATION:
             o = self.trading.submit_order(build_stop_request(symbol, qty, side, stop))
+        return {"order_id": str(o.id), "status": str(o.status.value)}
+
+    def replace_stop(self, symbol, qty, side, stop):
+        """Cancel resting orders on symbol and place an updated stop order.
+
+        Retries once after a short pause if Alpaca has not yet released the
+        shares from the cancelled order.
+        """
+        symbol = symbol.upper()
+        with _MUTATION:
+            self.cancel_open_orders(symbol)
+            try:
+                o = self.trading.submit_order(build_stop_request(symbol, qty, side, stop))
+            except Exception as e:
+                if not held_for_orders(e):
+                    raise
+                time.sleep(0.25)
+                self.cancel_open_orders(symbol)
+                o = self.trading.submit_order(build_stop_request(symbol, qty, side, stop))
         return {"order_id": str(o.id), "status": str(o.status.value)}
 
     def _open_order_list(self, symbol=None):
@@ -654,6 +682,7 @@ class Broker:
             except Exception as e:
                 if not held_for_orders(e):
                     raise
+                time.sleep(0.25)
                 self.cancel_open_orders(symbol)
                 raw = self._delete_position(symbol, qty)
             return self._order_ack(raw)

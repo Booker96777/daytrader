@@ -271,7 +271,116 @@ def _add(out, *, symbol, setup, side, price, anchor, quality, score, why, size_f
     })
 
 
-def signals_for(symbol, bars, summary, params=None, now=None):
+def benchmark_change(rows, benchmarks=("SPY", "QQQ")):
+    """Average intraday % change from open across broad-market benchmarks."""
+    vals = []
+    want = {s.upper() for s in benchmarks}
+    for row in rows or []:
+        sym = str(row.get("symbol") or "").upper()
+        chg = row.get("change_pct")
+        if sym in want and chg is not None:
+            try:
+                vals.append(float(chg))
+            except (TypeError, ValueError):
+                continue
+    return round(sum(vals) / len(vals), 4) if vals else None
+
+
+def _before_or_break_cutoff(now, cutoff):
+    """True when now in ET is strictly before the or_break entry cutoff."""
+    if cutoff in (None, ""):
+        return True
+    if isinstance(cutoff, str):
+        text = cutoff.strip().lower()
+        if text in ("", "none", "off", "0", "false"):
+            return True
+    return _clock_time(_as_et(now)) < _clock_time(cutoff)
+
+
+def _or_short_confirmed(today, or_low, confirm_bars):
+    """Require confirm_bars consecutive completed closes strictly below OR low."""
+    need = max(1, int(confirm_bars or 1))
+    if len(today) < need:
+        return False
+    return all(float(b["c"]) < or_low for b in today[-need:])
+
+
+def or_short_relative_weakness(symbol, summary, benchmark_change_pct, min_rw_pct=0.0):
+    """True when symbol shows relative weakness vs the broad market (SPY/QQQ).
+
+    Broad-market ETFs (SPY/QQQ) must themselves be red from the open; individual
+    stocks must lag the benchmark by more than min_rw_pct. When no benchmark
+    change is available, returns True so single-symbol callers stay compatible.
+    """
+    if benchmark_change_pct is None:
+        return True
+    sym_chg = summary.get("change_pct") if isinstance(summary, dict) else None
+    if sym_chg is None:
+        return False
+    try:
+        sym_chg = float(sym_chg)
+        bench = float(benchmark_change_pct)
+        margin = float(min_rw_pct or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if str(symbol or "").upper() in ("SPY", "QQQ"):
+        return sym_chg < -margin
+    return sym_chg < bench - margin
+
+
+def ratchet_stock_stop(plan, price, arm_r=1.5, trail_r=1.0):
+    """Trail an or_break stock stop (long or short) once profit reaches +arm_r R.
+
+    Until peak (long) or trough (short) reaches arm_r * initial_risk from
+    entry, the initial stop is untouched. Once armed, the stop trails trail_r
+    * initial_risk behind the extreme. Never loosens the stop and never crosses
+    the current price (stays at least $0.01 away).
+    """
+    if not plan or price is None:
+        return plan
+    try:
+        price = float(price)
+        entry = float(plan["entry"])
+        current = float(plan["stop"])
+        initial = float(plan.get("initial_stop", current))
+    except (KeyError, TypeError, ValueError):
+        return plan
+    if price <= 0 or entry <= 0:
+        return plan
+    side = "short" if str(plan.get("side") or "long").lower() == "short" else "long"
+    risk = float(plan.get("initial_risk") or abs(entry - initial))
+    if risk <= 0:
+        return plan
+    plan["initial_risk"] = risk
+    plan["initial_stop"] = initial
+    arm = max(0.0, float(arm_r if arm_r is not None else 1.5))
+    offset = max(0.0, float(trail_r if trail_r is not None else 1.0))
+
+    if side == "long":
+        peak = max(float(plan.get("peak") or entry), entry, price)
+        plan["peak"] = peak
+        if peak - entry + 1e-9 < arm * risk:
+            return plan
+        candidate = round(peak - offset * risk, 2)
+        candidate = min(candidate, round(price - 0.01, 2))
+        if candidate > current + 1e-9:
+            plan["stop"] = candidate
+            plan["trailed"] = True
+        return plan
+
+    trough = min(float(plan.get("trough") or entry), entry, price)
+    plan["trough"] = trough
+    if entry - trough + 1e-9 < arm * risk:
+        return plan
+    candidate = round(trough + offset * risk, 2)
+    candidate = max(candidate, round(price + 0.01, 2))
+    if candidate < current - 1e-9:
+        plan["stop"] = candidate
+        plan["trailed"] = True
+    return plan
+
+
+def signals_for(symbol, bars, summary, params=None, now=None, benchmark_change_pct=None):
     """Ranked setups for one symbol. Full signals outrank near-misses."""
     params = params or {}
     now = now or datetime.now(timezone.utc)
@@ -284,6 +393,15 @@ def signals_for(symbol, bars, summary, params=None, now=None):
     min_rvol = float(_param(params, "min_rvol", 0.5))
     min_rvol_near = float(_param(params, "min_rvol_near", 0.0))
     or_minutes = int(_param(params, "opening_range_minutes", summary.get("or_minutes") or 30))
+    or_cutoff = params["or_break_cutoff"] if "or_break_cutoff" in params else time(12, 0)
+    or_short_confirm = max(1, int(_param(params, "or_short_confirm_bars", 2)))
+    or_short_require_rw = bool(_param(params, "or_short_require_rw", True))
+    or_short_min_rw = float(_param(params, "or_short_min_rw_pct", 0.0))
+    bench = (
+        benchmark_change_pct
+        if benchmark_change_pct is not None
+        else summary.get("benchmark_change_pct")
+    )
     n_bars = int(_param(params, "momentum_bars", 5))
     ext_full = float(_param(params, "extension_full", 1.0))
     ext_near = float(_param(params, "extension_near", 0.6))
@@ -312,12 +430,27 @@ def signals_for(symbol, bars, summary, params=None, now=None):
     or_high, or_low = summary.get("or_high"), summary.get("or_low")
     or_done = bool(summary.get("or_complete"))
     if or_done and or_high is not None:
-        emit("or_break", "long", or_high,
-             last > or_high, _near(last, or_high, near_pct) and last <= or_high,
-             74, f"{or_minutes}m opening-range breakout")
-        emit("or_break", "short", or_low,
-             last < or_low, _near(last, or_low, near_pct) and last >= or_low,
-             74, f"{or_minutes}m opening-range breakdown")
+        if _before_or_break_cutoff(now, or_cutoff):
+            emit("or_break", "long", or_high,
+                 last > or_high, _near(last, or_high, near_pct) and last <= or_high,
+                 74, f"{or_minutes}m opening-range breakout")
+            short_held = last < or_low and _or_short_confirmed(today, or_low, or_short_confirm)
+            short_rw = (
+                True if not or_short_require_rw
+                else or_short_relative_weakness(symbol, summary, bench, or_short_min_rw)
+            )
+            short_near = (
+                or_short_confirm <= 1 and short_rw
+                and _near(last, or_low, near_pct) and last >= or_low
+            )
+            if short_held and short_rw:
+                emit("or_break", "short", or_low,
+                     True, False,
+                     74, f"{or_minutes}m opening-range breakdown (confirmed, weak vs market)")
+            elif short_near:
+                emit("or_break", "short", or_low,
+                     False, True,
+                     74, f"{or_minutes}m opening-range breakdown")
         # Continuation: already through the level, pulled back onto it, last bar resumes.
         if len(today) >= 3 and float(today[-3]["h"]) > or_high and float(today[-2]["l"]) <= or_high * 1.002:
             emit("continuation", "long", or_high,
