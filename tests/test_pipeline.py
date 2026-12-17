@@ -184,10 +184,21 @@ class DashboardPageTests(unittest.TestCase):
             cls.html = handle.read()
 
     def test_new_panels_are_present(self):
-        for marker in ('id="pnlHero"', 'id="odo"', 'id="hsTrades"', 'id="hsWins"', 'id="hsLosses"',
-                       'id="hsWinPct"', 'id="dots"', 'id="pipe"', 'id="sigline"', 'id="tapeTrack"',
+        for marker in ('id="pipe"', 'id="sigline"', 'id="tapeTrack"',
                        'class="badge '):
             self.assertIn(marker, self.html)
+
+    def test_book_balances_lead_and_combined_hero_is_gone(self):
+        # Booker, Dec 17: stocks and crypto balances back at the top, no combined P&L headline.
+        for marker in ('id="pnlHero"', 'id="odo"', 'COMBINED P&amp;L', 'renderHero'):
+            self.assertNotIn(marker, self.html)
+        main = self.html.index("<main>")
+        books = self.html.index('id="booksWrap"')
+        pipe = self.html.index('id="pipePanel"')
+        self.assertLess(main, books)
+        self.assertLess(books, pipe)
+        first_section = self.html.index("<section", main)
+        self.assertEqual(first_section, self.html.index('<section class="wide" id="booksWrap">'))
 
     def test_theme_is_unchanged(self):
         for token in ("--bg: #0b0f14", "JetBrains Mono", "--green: #3ddc97", "--red: #ff5c6c",
