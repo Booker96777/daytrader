@@ -99,7 +99,7 @@
     .ev { grid-template-columns: 44px 1fr; } .ev .tag { grid-column: 2; grid-row: 1; } .ev .body { grid-column: 1 / -1; }
   }
 
-  /* ---- visual upgrades: hero P&L, pipeline strip, ticker tape, softer panels ---- */
+  /* ---- visual upgrades: pipeline strip, ticker tape, softer panels ---- */
   :root { --edge: rgba(122,138,154,.18); --edge-hi: rgba(122,138,154,.32); }
   .panel, .bookcard { border: 1px solid var(--edge); }
   .bookcard.stocks { border-top: 1px solid rgba(90,169,255,.6); background-image: linear-gradient(180deg, rgba(90,169,255,.07), transparent 56px); }
@@ -122,31 +122,6 @@
   .tape-item.crypto b { color: var(--amber); } .tape-item.stock b { color: var(--blue); }
   .tape-sep { color: var(--dim); opacity: .3; }
   @keyframes tapeScroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
-
-  .pnlhero { position: relative; overflow: hidden; }
-  .pnlhero::before { content: ""; position: absolute; inset: 0; pointer-events: none; background: radial-gradient(ellipse 60% 120% at 0% 0%, var(--hero-glow, rgba(122,138,154,.07)), transparent 70%); transition: background .6s; }
-  .pnlhero.up { --hero-glow: rgba(61,220,151,.10); } .pnlhero.down { --hero-glow: rgba(255,92,108,.10); }
-  .pnlhero > * { position: relative; }
-  .herorow { display: flex; flex-wrap: wrap; gap: 18px 40px; align-items: flex-end; justify-content: space-between; }
-  .heroleft { min-width: 0; flex: 1 1 360px; }
-  .odo { font: 600 clamp(36px, 8.5vw, 60px)/1 var(--mono); letter-spacing: -.03em; display: inline-flex; align-items: flex-start; height: 1em; overflow: hidden; font-variant-numeric: tabular-nums; }
-  .odo.up { color: var(--green); text-shadow: 0 0 22px rgba(61,220,151,.28); } .odo.down { color: var(--red); text-shadow: 0 0 22px rgba(255,92,108,.28); }
-  .od-d { display: inline-block; height: 1em; overflow: hidden; }
-  .od-strip { display: block; transition: transform .9s cubic-bezier(.2,.8,.2,1); }
-  .od-strip i { display: block; height: 1em; line-height: 1; font-style: normal; }
-  .od-c { display: inline-block; height: 1em; line-height: 1; }
-  .herosub { margin: 10px 0 14px; color: var(--dim); font: 12px var(--mono); }
-  .statrow { display: flex; flex-wrap: wrap; gap: 8px 28px; }
-  .statrow .st .k { font: 600 10px var(--mono); letter-spacing: .1em; }
-  .statrow .st .v { font-size: 20px; }
-  .dotwrap { flex: 0 0 auto; }
-  .dotwrap .k { font: 600 10px var(--mono); letter-spacing: .1em; margin-bottom: 8px; }
-  .dots { display: grid; grid-template-columns: repeat(4, 20px); grid-auto-rows: 20px; gap: 8px; }
-  .dot { width: 20px; height: 20px; border-radius: 50%; background: rgba(122,138,154,.12); border: 1px solid var(--edge); }
-  .dot.win { background: var(--green); border-color: var(--green); box-shadow: 0 0 8px -2px var(--green); }
-  .dot.loss { background: var(--red); border-color: var(--red); box-shadow: 0 0 8px -2px var(--red); }
-  .dot.newest { outline: 1px solid var(--text); outline-offset: 2px; }
-  .dotnote { margin-top: 8px; color: var(--dim); font: 11px var(--mono); }
 
   .pipe { display: grid; gap: 8px; }
   .lane { display: flex; align-items: stretch; gap: 6px; }
@@ -175,13 +150,12 @@
 
   @media (max-width: 760px) {
     .lane { flex-wrap: wrap; } .lanehead { flex: 1 0 100%; } .pbox { flex: 1 1 calc(50% - 6px); } .parrow { display: none; }
-    .dots { grid-template-columns: repeat(4, 22px); grid-auto-rows: 22px; } .dot { width: 22px; height: 22px; }
   }
   @media (max-width: 520px) { .note { display: none; } .panel h2 { gap: 8px; } }
   @media (prefers-reduced-motion: reduce) {
     .tape { overflow-x: auto; -webkit-mask-image: none; mask-image: none; }
     .tape-track { animation: none; }
-    .od-strip, .pbox, .pnlhero::before { transition: none; }
+    .pbox { transition: none; }
     .pbox.fresh, .sigline .cur, .eqpulse { animation: none; }
   }
 </style>
@@ -202,33 +176,6 @@
 <div class="tape" id="tape" aria-hidden="true"><div class="tape-track" id="tapeTrack"></div></div>
 <div id="err"></div>
 <main>
-  <section class="panel wide pnlhero" id="pnlHero">
-    <h2><span id="heroTitle">COMBINED P&amp;L · STOCKS + CRYPTO</span><span class="c-dim note">closed trades: last 30 days</span></h2>
-    <div class="herorow">
-      <div class="heroleft">
-        <div class="odo" id="odo" role="img" aria-label="Combined P&amp;L">—</div>
-        <div class="herosub" id="heroSubline">Waiting for the books…</div>
-        <div class="statrow">
-          <div class="st"><div class="k">TRADES</div><div class="v" id="hsTrades">—</div></div>
-          <div class="st"><div class="k">WINS</div><div class="v" id="hsWins">—</div></div>
-          <div class="st"><div class="k">LOSSES</div><div class="v" id="hsLosses">—</div></div>
-          <div class="st"><div class="k">WIN %</div><div class="v" id="hsWinPct">—</div></div>
-        </div>
-      </div>
-      <div class="dotwrap">
-        <div class="k">LAST 12 CLOSED</div>
-        <div class="dots" id="dots"></div>
-        <div class="dotnote" id="dotsNote"></div>
-      </div>
-    </div>
-  </section>
-
-  <section class="panel wide" id="pipePanel">
-    <h2><span>PIPELINE</span><span class="c-dim note">a stage lights up when its events arrive in the log</span></h2>
-    <div class="pipe" id="pipe"><div class="empty">Waiting for the pipeline…</div></div>
-    <div class="sigline" id="sigline" aria-live="polite"><span class="sg">&gt;</span><span class="sm">waiting for the first decision</span></div>
-  </section>
-
   <section class="wide" id="booksWrap">
     <div class="books">
       <div class="bookcard stocks" id="bookStocks">
@@ -259,6 +206,12 @@
       </div>
     </div>
     <div class="recon" id="bookRecon"></div>
+  </section>
+
+  <section class="panel wide" id="pipePanel">
+    <h2><span>PIPELINE</span><span class="c-dim note">a stage lights up when its events arrive in the log</span></h2>
+    <div class="pipe" id="pipe"><div class="empty">Waiting for the pipeline…</div></div>
+    <div class="sigline" id="sigline" aria-live="polite"><span class="sg">&gt;</span><span class="sm">waiting for the first decision</span></div>
   </section>
 
   <section class="panel wide">
@@ -750,81 +703,10 @@ function feedHtml(ev) {
 }
 
 
-// ---- visual upgrades: hero P&L, pipeline strip, signal line, ticker tape ----
+// ---- visual upgrades: pipeline strip, signal line, ticker tape ----
 // Display only. Every renderer reads /api/state and never writes anything back.
 const REDUCED = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 const safe = (name, fn) => { try { fn(); } catch (e) { if (window.console) console.warn(name + " failed", e); } };
-
-// Odometer: one digit column per digit, rolled with a CSS transform. Same shape
-// of number = only the changed digits roll; a new shape (extra digit, sign) rebuilds.
-function odoRender(el, text) {
-  const chars = Array.from(text);
-  const sig = chars.map(c => /\d/.test(c) ? "#" : c).join("");
-  const digits = chars.filter(c => /\d/.test(c)).map(Number);
-  if (el._sig !== sig) {
-    const first = el._sig === undefined;
-    el.innerHTML = chars.map(c => /\d/.test(c)
-      ? '<span class="od-d"><span class="od-strip">' + [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => "<i>" + n + "</i>").join("") + "</span></span>"
-      : '<span class="od-c">' + esc(c) + "</span>").join("");
-    el._sig = sig;
-    const strips = el.querySelectorAll(".od-strip");
-    if (!REDUCED && first) {            // first paint counts up from zero
-      strips.forEach(s => { s.style.transition = "none"; s.style.transform = "translateY(0)"; });
-      void el.offsetWidth;
-      strips.forEach((s, i) => { s.style.transition = "transform " + (0.7 + i * 0.08).toFixed(2) + "s cubic-bezier(.2,.8,.2,1)"; });
-    }
-  }
-  el.querySelectorAll(".od-strip").forEach((s, i) => { s.style.transform = "translateY(" + (-(digits[i] || 0)) + "em)"; });
-  el.setAttribute("aria-label", text);
-  el.setAttribute("title", text);
-}
-
-function renderHero(s) {
-  const root = $("pnlHero");
-  const c = s.books && !s.books.error ? s.books.combined : null;
-  let total, day, sub;
-  if (c && c.total_pnl != null) {
-    total = Number(c.total_pnl); day = Number(c.day_pnl || 0);
-    sub = "Today " + usd(day, true) + " · total " + usd(Number(c.total != null ? c.total : c.trading_equity)) + " on a " + usd(Number(c.base_capital || 0)) + " base" +
-      (Number(c.vault_balance) > 0 ? " · vault " + usd(Number(c.vault_balance)) : "");
-    $("heroTitle").textContent = "COMBINED P&L · STOCKS + CRYPTO";
-  } else if (s.account) {
-    total = Number(s.account.day_pnl || 0); day = total;
-    sub = "Alpaca account today · virtual books are not available";
-    $("heroTitle").textContent = "ACCOUNT P&L TODAY";
-  } else { return; }
-  const text = usd(total, true);
-  root.classList.toggle("up", total > 0); root.classList.toggle("down", total < 0);
-  const odo = $("odo");
-  odo.className = "odo " + cls(total);
-  odoRender(odo, total === 0 ? "$0.00" : text);
-  $("heroSubline").textContent = sub;
-
-  const a = (s.stats && s.stats.all_time) || {};
-  const trades = (s.stats && s.stats.trades) || [];
-  const n = a.count != null ? a.count : trades.length;
-  const wins = a.wins != null ? a.wins : trades.filter(t => t.pnl > 0).length;
-  const losses = a.losses != null ? a.losses : n - wins;
-  $("hsTrades").textContent = String(n);
-  $("hsWins").textContent = String(wins);
-  $("hsLosses").textContent = String(losses);
-  $("hsWinPct").textContent = n ? Math.round(wins / n * 100) + "%" : "—";
-  $("hsWinPct").className = "v " + (n ? (wins / n >= 0.5 ? "up" : "down") : "");
-  $("hsWins").className = "v " + (wins ? "up" : ""); $("hsLosses").className = "v " + (losses ? "down" : "");
-
-  // Last 12 closed trades, oldest to newest, newest at the bottom right.
-  const recent = trades.slice(0, 12).reverse();
-  const cells = [];
-  for (let i = 0; i < 12 - recent.length; i++) cells.push('<span class="dot" aria-hidden="true"></span>');
-  recent.forEach((t, i) => {
-    const win = t.pnl > 0;
-    cells.push('<span class="dot ' + (win ? "win" : "loss") + (i === recent.length - 1 ? " newest" : "") + '" title="' + esc(t.symbol + " " + usd(t.pnl, true) + " · " + t.closed) + '"></span>');
-  });
-  $("dots").innerHTML = cells.join("");
-  $("dots").setAttribute("role", "img");
-  $("dots").setAttribute("aria-label", "Last " + recent.length + " closed trades: " + recent.filter(t => t.pnl > 0).length + " wins, " + recent.filter(t => t.pnl <= 0).length + " losses");
-  $("dotsNote").textContent = recent.length ? "green win · red loss · newest outlined" : "no closed trades yet";
-}
 
 // ---- pipeline strip ----
 const PIPE_KIND = {data: "", agent: "", risk: "k-risk", exec: "k-exec", exit: "k-exit", pnl: ""};
@@ -901,7 +783,7 @@ async function refresh() {
   let s;
   try { s = await (await fetch("/api/state")).json(); } catch (e) { $("err").style.display = "block"; $("err").textContent = "Can't reach the server."; return; }
   last = s;
-  safe("hero", () => renderHero(s)); safe("pipeline", () => setPipeline(s)); safe("tape", () => renderTape(s));
+  safe("pipeline", () => setPipeline(s)); safe("tape", () => renderTape(s));
   $("err").style.display = s.error ? "block" : "none"; $("err").textContent = s.error ? "Alpaca error: " + s.error : "";
   $("mode").textContent = s.mode; $("mode").className = "pill " + (s.mode === "LIVE" ? "c-red" : "c-blue");
   if (s.clock) { $("market").textContent = s.clock.is_open ? "MARKET OPEN" : "MARKET CLOSED"; $("market").className = "pill " + (s.clock.is_open ? "c-green" : "c-dim"); }
