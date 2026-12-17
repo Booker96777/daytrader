@@ -16,6 +16,7 @@ from functools import wraps
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 import config
+import learning
 import llm
 import setup_pnl
 import stats
@@ -41,6 +42,7 @@ FEED_TYPES = (
     "crypto_error", "crypto_declined", "crypto_start", "crypto_paused",
     "crypto_resume", "crypto_disabled",
     "setup_pnl", "setup_pnl_summary",
+    "learning_review", "learning_lessons", "learning_error",
 )
 
 
@@ -231,6 +233,7 @@ def state():
     crypto_status_public = {k: v for k, v in crypto_status.items() if k != "trader"}
     out["crypto_engine"] = crypto_status_public
     out["setup_pnl"] = setup_pnl.public_summary()
+    out["learning"] = learning.public_state()
     out["events"] = [e for e in read_log() if e.get("type") in FEED_TYPES][-60:]
     # Display only: last event per pipeline stage and the latest decision, for the
     # dashboard's pipeline strip. It reads the log tail, so the periodic
@@ -314,11 +317,21 @@ def run_crypto():
         log("crypto_error", error=f"Crypto engine stopped: {e}")
 
 
+def run_learning():
+    """Stats refresh, lesson distillation, and the nightly review. Never trades."""
+    try:
+        learning.run_loop(client_factory=llm.make_client if llm.api_key_for() else None)
+    except Exception as e:
+        log("learning_error", error=f"Learning loop stopped: {e}")
+
+
 def start_background():
     """Start the equity loop and, unless disabled, the crypto loop. Returns the threads."""
     threads = [threading.Thread(target=run_agent, name="equities", daemon=True)]
     if config.CRYPTO_ENABLED:
         threads.append(threading.Thread(target=run_crypto, name="crypto", daemon=True))
+    if learning.ENABLED:
+        threads.append(threading.Thread(target=run_learning, name="learning", daemon=True))
     for thread in threads:
         thread.start()
     return threads

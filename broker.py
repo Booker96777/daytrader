@@ -175,6 +175,25 @@ def build_stop_request(symbol, qty, side, stop):
     )
 
 
+
+def _stock_signal_params():
+    """config.SIGNALS plus any entry-filter tweak the nightly review accepted."""
+    try:
+        import learning
+        return learning.stock_signal_params()
+    except Exception:
+        return config.SIGNALS
+
+
+def _crypto_signal_params():
+    """config.crypto_signal_params() plus any accepted entry-filter tweak."""
+    try:
+        import learning
+        return learning.crypto_signal_params()
+    except Exception:
+        return config.crypto_signal_params()
+
+
 class _ExactQtyOrder:
     """Alpaca order whose qty is a decimal string, not a binary float.
 
@@ -476,7 +495,7 @@ class Broker:
             info["symbol"] = s
             info["shortable"] = self._easy_to_short(s)
             info["signals"] = market.signals_for(
-                s, bars, info, config.SIGNALS, now=when)
+                s, bars, info, _stock_signal_params(), now=when)
             rows.append(info)
         return rows
 
@@ -769,7 +788,7 @@ class Broker:
         raw = self._fetch_crypto_bars(symbols, minutes=minutes)
         quotes = self.crypto_quotes(symbols)
         when = now or datetime.now(timezone.utc)
-        params = config.crypto_signal_params()
+        params = _crypto_signal_params()
         rows = []
         for s in symbols:
             rules = self.crypto_asset_rules(s)

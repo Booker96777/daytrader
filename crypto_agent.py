@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 import config
 import crypto_market
+import learning
 import virtual_books
 from clocks import as_datetime
 from config import is_crypto_position, normalize_crypto_symbol
@@ -350,6 +351,8 @@ class CryptoTrader:
         signals = crypto_market.rank_signals(rows)
         if not signals:
             return 0, "no ranked signal"
+        # Working setups first; clearly losing ones are paused or probed small.
+        signals = learning.rank(signals, "crypto", now)
         opened = 0
         cap = max(int(config.CRYPTO_ENTRIES_PER_CYCLE or 1), 1)
         blocked = []
@@ -374,8 +377,14 @@ class CryptoTrader:
             if sig.get("quality") != "full":
                 blocked.append(f"{sym} skipped ({sig.get('quality') or 'unranked'} setup)")
                 continue
+            learned = learning.gate("crypto", sig.get("setup"), sym, now)
+            if learned["status"] == "disabled":
+                blocked.append(f"{sym} {sig.get('setup')} paused by learning ({learned['reason']})")
+                continue
             rules = self._rules(sym)
-            factor = float(sig.get("size_factor") or 1)
+            # The learned multiplier is clamped to [0, 1]: it can only shrink the
+            # size crypto_qty_for allows, never raise it.
+            factor = float(sig.get("size_factor") or 1) * learning.clamp_factor(learned["factor"])
             day_pnl = self.risk.current_pnl(book)
             budget = spendable_usd(account, reserved)
             qty = crypto_qty_for(

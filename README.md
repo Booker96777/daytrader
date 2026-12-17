@@ -392,3 +392,14 @@ as `*.pre-reset-<UTC stamp>.json` beside the originals. The token is stored in
 the books file, so restarts and redeploys with the same value never rebuild
 again. Until Alpaca can fund the books (reset not done, new keys not set) the
 rebuild waits and `books.reconciliation.reset_pending` says why.
+
+## Learning loop (learning.py)
+
+The bot studies its own closed trades (per book, per setup, per symbol and per hour, with recent trades weighted more) and adapts:
+
+- **Stocks:** each Grok cycle gets a short "your track record" block (best and worst setups and symbols plus up to four one-line lessons). The 10:30 fallback ranks working setups first and skips clearly losing combos.
+- **Crypto:** after 8+ trades, a setup or setup x symbol with clearly negative expectancy is paused. After a 48 h cooldown one probe trade at 1/4 size is allowed; a winning probe re-enables it at 1/2 size. Weak combos trade at 1/2 size. Candidates are ranked by learned edge.
+- **Lessons:** a background thread asks the model for one line per new closed trade (batched, deduped, capped at 30) into lessons.json next to the ledger.
+- **Nightly review (4:20 PM ET, weekdays):** replays recent bars with backtest.py, tries one-step tweaks to a few non-risk entry filters, and keeps one only if it beats the current setting out of sample by a clear margin. Accepted tweaks live in learning.json.
+
+Learning never raises size (the multiplier is clamped to 0..1) and never touches risk limits, stops, targets, halts, the profit vaults, or paper/live mode. Turn it off with LEARNING_ENABLED=0, or only the filter tweaks with LEARNING_TUNING=0.
