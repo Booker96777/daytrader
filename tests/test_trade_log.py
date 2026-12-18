@@ -21,12 +21,14 @@ class TradeLogPageTests(unittest.TestCase):
     def setUp(self):
         self.html = page()
 
-    def test_trade_log_sits_below_open_positions_and_above_setup_pnl(self):
-        positions = self.html.index("<h2>OPEN POSITIONS</h2>")
+    def test_trade_log_sits_below_stocks_balance_and_above_equity_chart(self):
+        # Booker, Dec 18: "Move trade log above equity chart" (stocks balance stays at the top).
+        balance = self.html.index('id="bookStocks"')
         log = self.html.index('id="tradeLogPanel"')
-        setup = self.html.index("PER-SETUP P&amp;L")
-        self.assertLess(positions, log)
-        self.assertLess(log, setup)
+        chart = self.html.index('id="chartStocks"')
+        self.assertLess(balance, log)
+        self.assertLess(log, chart)
+        self.assertEqual(self.html.count('id="tradeLogPanel"'), 1)
 
     def test_old_closed_trades_table_is_removed(self):
         self.assertNotIn("CLOSED TRADES", self.html)

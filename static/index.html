@@ -331,6 +331,20 @@
         <div class="empty">Waiting for the stocks book…</div>
       </div>
     </div>
+    <section class="panel wide tl-panel" id="tradeLogPanel" aria-label="Trade log">
+      <div class="tl-head">
+        <span class="tl-title">TRADE LOG</span>
+        <span class="tl-sum" id="tradeLogSum">—</span>
+        <span class="tl-filters" id="tradeLogFilters" role="group" aria-label="Filter trades">
+          <button data-f="all" class="on">ALL</button><button data-f="wins">WINS</button><button data-f="losses">LOSSES</button>
+        </span>
+      </div>
+      <div class="tl-cols"><span><span class="tl-hfull">CLOSED (ET)</span><span class="tl-hshort">TIME</span></span><span>TRADE</span><span>P&amp;L</span></div>
+      <div class="tl-scrollwrap"><div class="tl-scroll" id="tradeLog" tabindex="0"><div class="tl-empty">Waiting for closed trades…</div></div>
+      <div class="tl-bar" id="tradeLogBar" aria-hidden="true"><i></i></div></div>
+      <div class="tl-foot"><span id="tradeLogFoot"></span><span>scroll for older trades ↓</span></div>
+    </section>
+
     <div class="books charts" id="equityCharts">
       <div class="bookcard stocks chartcard" id="chartStocks" data-book="stocks">
         <h2><span>STOCKS EQUITY</span><span class="tabs rangebar"><button data-range="1H">1H</button><button data-range="1D" class="on">1D</button><button data-range="7D">7D</button><button data-range="ALL">ALL</button></span></h2>
@@ -387,19 +401,6 @@
     <div id="positions" class="empty">None open</div>
   </section>
 
-  <section class="panel wide tl-panel" id="tradeLogPanel" aria-label="Trade log">
-    <div class="tl-head">
-      <span class="tl-title">TRADE LOG</span>
-      <span class="tl-sum" id="tradeLogSum">—</span>
-      <span class="tl-filters" id="tradeLogFilters" role="group" aria-label="Filter trades">
-        <button data-f="all" class="on">ALL</button><button data-f="wins">WINS</button><button data-f="losses">LOSSES</button>
-      </span>
-    </div>
-    <div class="tl-cols"><span><span class="tl-hfull">CLOSED (ET)</span><span class="tl-hshort">TIME</span></span><span>TRADE</span><span>P&amp;L</span></div>
-    <div class="tl-scrollwrap"><div class="tl-scroll" id="tradeLog" tabindex="0"><div class="tl-empty">Waiting for closed trades…</div></div>
-    <div class="tl-bar" id="tradeLogBar" aria-hidden="true"><i></i></div></div>
-    <div class="tl-foot"><span id="tradeLogFoot"></span><span>scroll for older trades ↓</span></div>
-  </section>
 
   <section class="panel wide">
     <h2>PER-SETUP P&amp;L <span class="c-dim">stocks</span></h2>
