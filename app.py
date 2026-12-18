@@ -7,6 +7,7 @@ The two trading loops are daemon threads. Neither one calls into the other, so
 a long equity model turn cannot stall crypto, and the crypto cycle cannot stall
 the dashboard.
 """
+import hmac
 import json
 import os
 import threading
@@ -26,6 +27,7 @@ from broker import Broker
 from config import is_crypto_position, normalize_crypto_symbol
 from crypto_agent import CryptoTrader
 import pipeline  # dashboard pipeline view (display only)
+import research  # structured research-bias / event-avoidance hook (shrink-only)
 
 app = Flask(__name__, static_folder="static")
 broker = Broker()
@@ -43,6 +45,7 @@ FEED_TYPES = (
     "crypto_resume", "crypto_disabled",
     "setup_pnl", "setup_pnl_summary",
     "learning_review", "learning_lessons", "learning_error",
+    "research_action",
 )
 
 
@@ -234,6 +237,10 @@ def state():
     out["crypto_engine"] = crypto_status_public
     out["setup_pnl"] = setup_pnl.public_summary()
     out["learning"] = learning.public_state()
+    try:
+        out["research"] = research.status()
+    except Exception as e:
+        out["research"] = {"active": False, "error": str(e)}
     out["events"] = [e for e in read_log() if e.get("type") in FEED_TYPES][-60:]
     # Display only: last event per pipeline stage and the latest decision, for the
     # dashboard's pipeline strip. It reads the log tail, so the periodic
@@ -289,6 +296,58 @@ def resume_crypto():
         return jsonify({"ok": False, "error": "crypto engine is not running"}), 409
     trader.resume()
     return jsonify({"ok": True})
+
+
+def _research_auth():
+    """Bearer check for research writes. Fails closed: 503 when no token is
+    configured, 401 when the token is missing or wrong."""
+    token = (os.getenv("RESEARCH_API_TOKEN") or "").strip()
+    if not token:
+        return jsonify({"ok": False, "error": "RESEARCH_API_TOKEN is not configured"}), 503
+    header = request.headers.get("Authorization", "")
+    scheme, _, supplied = header.partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+            supplied.strip().encode("utf-8"), token.encode("utf-8")):
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    return None
+
+
+@app.route("/api/research", methods=["GET"])
+@protected
+def research_get():
+    brief, error = research.load_brief()
+    view = research.status()
+    return jsonify({"ok": True, "brief": brief, **view})
+
+
+@app.route("/api/research", methods=["POST"])
+def research_post():
+    denied = _research_auth()
+    if denied:
+        return denied
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return jsonify({"ok": False, "error": "body must be JSON"}), 400
+    try:
+        brief = research.normalize_brief(payload)
+    except research.ResearchError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    try:
+        research.save_brief(brief)
+    except OSError as e:
+        return jsonify({"ok": False, "error": f"could not persist brief: {e}"}), 500
+    research.record_action("brief_saved", "all", "", "", f"research brief saved: {brief.get('summary', '')}", brief=brief)
+    return jsonify({"ok": True, "brief": brief, "active": research.active_brief() is not None})
+
+
+@app.route("/api/research", methods=["DELETE"])
+def research_delete():
+    denied = _research_auth()
+    if denied:
+        return denied
+    removed = research.clear_brief()
+    research.record_action("brief_cleared", "all", "", "", "research brief cleared")
+    return jsonify({"ok": True, "cleared": removed})
 
 
 def run_agent():
