@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import config
 import crypto_market
 import learning
+import research
 import virtual_books
 from clocks import as_datetime
 from config import is_crypto_position, normalize_crypto_symbol
@@ -377,6 +378,13 @@ class CryptoTrader:
             if sig.get("quality") != "full":
                 blocked.append(f"{sym} skipped ({sig.get('quality') or 'unranked'} setup)")
                 continue
+            # Research hook: macro blackouts and the avoid list block NEW
+            # entries only; exits above are never gated by research.
+            why = research.crypto_entry_block(sym, now)
+            if why:
+                blocked.append(f"{sym}: {why}")
+                log("crypto_blocked", symbol=sym, qty=0, side="buy", why=why)
+                continue
             learned = learning.gate("crypto", sig.get("setup"), sym, now)
             if learned["status"] == "disabled":
                 blocked.append(f"{sym} {sig.get('setup')} paused by learning ({learned['reason']})")
@@ -392,11 +400,18 @@ class CryptoTrader:
                 blocked.append(f"{sym} {sig.get('setup')} stood down by Kelly (no proven edge)")
                 continue
             factor *= kelly
+            # Research bias multiplier, clamped to [0, 1]: shrink-only.
+            research_mult = research.crypto_size_mult(sym, now)
+            factor *= research_mult
             day_pnl = self.risk.current_pnl(book)
             budget = spendable_usd(account, reserved)
             qty = crypto_qty_for(
                 sig["entry"], sig["stop"], account, factor, rules,
                 day_pnl=day_pnl, reserved_usd=reserved)
+            if research_mult < 1.0:
+                research.note_crypto_size(sym, None, qty, now)
+            elif research.entry_decision("crypto", sym, "long", now).get("action") == "tagged":
+                research.note_crypto_size(sym, qty, qty, now)
             if qty <= 0:
                 floor = max(min_notional, float(rules.get("min_notional") or 0))
                 if budget + 1e-9 < floor:

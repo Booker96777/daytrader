@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import config
 import learning
 import llm
+import research
 import market
 import virtual_books
 from broker import Broker, fit_stop, held_for_orders, stop_rejection_base
@@ -451,6 +452,11 @@ class Trader:
             qty, why = self._kelly_cap(symbol, qty, side, args_reason)
             if why:
                 return self._blocked(symbol, qty, side, why)
+        # Research hook: macro blackouts / avoid list block, bias can only
+        # shrink (multiplier clamped to [0, 1]). No-op without an active brief.
+        qty, why = research.apply_stock_entry(symbol, qty, side, now=self._cycle_now)
+        if why:
+            return self._blocked(symbol, qty, side, why)
         reason = self.risk.check_order(symbol, qty, side, price, acct, pos, stop=stop, asset=asset)
         if reason:
             return self._blocked(symbol, qty, side, reason)
@@ -637,6 +643,8 @@ class Trader:
         ranked = market.format_signals(signals[:12])
         learned = learning.prompt_block("stocks")
         learned = f"{learned}\n\n" if learned else ""
+        researched = research.prompt_block("stocks", self._cycle_now)
+        researched = f"{researched}\n\n" if researched else ""
         user_msg = (
             f"Time: {clock['now']}. Market closes {clock['next_close']}.\n"
             f"New opens today: {self.risk.trades_today}/{config.MAX_TRADES_PER_DAY}.\n"
@@ -644,6 +652,7 @@ class Trader:
             f"Stops recorded this session:\n{stops}\n\n"
             f"Watchlist snapshot (all {len(config.WATCHLIST)} symbols, one batched pull):\n{snap}\n\n"
             f"{learned}"
+            f"{researched}"
             f"Ranked signals, best first. Take the top one you are not already in:\n{ranked}\n\n"
             f"Headlines:\n{news}\n\n"
             "Default is yes. Place the order, or decline with the risk rule that blocks every signal."

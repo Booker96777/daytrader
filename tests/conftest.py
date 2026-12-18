@@ -10,3 +10,6 @@ os.environ.setdefault("VIRTUAL_BOOKS_FILE", os.path.join(_TMP, "virtual_books.js
 os.environ.setdefault("LEARNING_ENABLED", "0")
 os.environ.setdefault("LESSONS_FILE", os.path.join(_TMP, "lessons.json"))
 os.environ.setdefault("LEARNING_FILE", os.path.join(_TMP, "learning.json"))
+# Research brief and its action log stay in the temp dir too.
+os.environ.setdefault("RESEARCH_BRIEF_FILE", os.path.join(_TMP, "research_brief.json"))
+os.environ.setdefault("RESEARCH_ACTIONS_FILE", os.path.join(_TMP, "research_actions.jsonl"))
