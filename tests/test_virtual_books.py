@@ -409,14 +409,16 @@ class DashboardBooksTests(unittest.TestCase):
             self.assertIn(field, books["stocks"])
             self.assertIn(field, books["crypto"])
 
-    def test_dashboard_page_renders_both_books_side_by_side(self):
+    def test_dashboard_page_renders_the_stocks_book_only(self):
         page = os.path.join(os.path.dirname(__file__), "..", "static", "index.html")
         with open(page) as handle:
             html = handle.read()
         self.assertIn("STOCKS PAPER BALANCE", html)
-        self.assertIn("CRYPTO PAPER BALANCE", html)
+        # Booker, Dec 18: crypto removed from the dashboard.
+        self.assertNotIn("CRYPTO PAPER BALANCE", html)
+        self.assertNotIn('id="bookCrypto"', html)
         self.assertIn("renderBooks", html)
-        self.assertIn("grid-template-columns: 1fr 1fr", html)
+        self.assertIn(".books { display: grid; grid-template-columns: 1fr;", html)
 
 
 if __name__ == "__main__":

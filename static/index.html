@@ -23,8 +23,6 @@
   .controls button { background: transparent; border-radius: 6px; padding: 7px 12px; font: 600 11px var(--mono); cursor: pointer; }
   #kill { color: var(--red); border: 1px solid var(--red); }
   #kill:hover { background: var(--red); color: var(--bg); }
-  #killCrypto { color: var(--amber); border: 1px solid var(--amber); }
-  #killCrypto:hover { background: var(--amber); color: var(--bg); }
   #resume { color: var(--green); border: 1px solid var(--green); display: none; }
   #resume:hover { background: var(--green); color: var(--bg); }
   main { display: grid; gap: 12px; padding: 12px 16px 32px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); max-width: 1280px; margin: 0 auto; }
@@ -53,11 +51,11 @@
   .ev .t { color: var(--dim); font: 12px var(--mono); }
   .ev .tag { font: 600 10px var(--mono); padding-top: 2px; }
   .ev .body { white-space: pre-wrap; word-break: break-word; }
-  .tag.trade, .tag.fallback, .tag.crypto_trade, .tag.crypto_fallback { color: var(--green); }
-  .tag.blocked, .tag.halted, .tag.error, .tag.crypto_blocked, .tag.crypto_halt, .tag.crypto_error { color: var(--red); }
+  .tag.trade, .tag.fallback { color: var(--green); }
+  .tag.blocked, .tag.halted, .tag.error { color: var(--red); }
   .tag.summary { color: var(--blue); }
-  .tag.flatten, .tag.declined, .tag.crypto_flatten, .tag.crypto_stop, .tag.crypto_target, .tag.crypto_trail, .tag.crypto_paused, .tag.crypto_declined { color: var(--amber); }
-  .tag.thought, .tag.start, .tag.crypto_start, .tag.crypto_resume { color: var(--dim); }
+  .tag.flatten, .tag.declined { color: var(--amber); }
+  .tag.thought, .tag.start { color: var(--dim); }
   .tag.setup_pnl, .tag.setup_pnl_summary { color: var(--blue); }
   .tag.learning_review, .tag.learning_lessons { color: var(--blue); }
   .learn { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
@@ -71,9 +69,9 @@
   .limits { color: var(--dim); font-size: 12px; margin-top: 12px; }
   #err { display: none; margin: 12px 16px 0; padding: 10px 12px; border: 1px solid var(--red); border-radius: 8px; color: var(--red); font-size: 13px; }
   #feed { max-height: 520px; overflow-y: auto; }
-  .books { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .books { display: grid; grid-template-columns: 1fr; gap: 12px; }
   .bookcard { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; min-width: 0; }
-  .bookcard.stocks { border-top: 3px solid var(--blue); } .bookcard.crypto { border-top: 3px solid var(--amber); }
+  .bookcard.stocks { border-top: 3px solid var(--blue); } 
   .bookcard h2 { margin: 0 0 10px; font: 600 11px var(--mono); color: var(--dim); letter-spacing: .1em; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .bookcard .big { font: 600 30px var(--mono); letter-spacing: -.02em; margin-bottom: 10px; }
   .bookcard .grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
@@ -111,7 +109,6 @@
   :root { --edge: rgba(122,138,154,.18); --edge-hi: rgba(122,138,154,.32); }
   .panel, .bookcard { border: 1px solid var(--edge); }
   .bookcard.stocks { border-top: 1px solid rgba(90,169,255,.6); background-image: linear-gradient(180deg, rgba(90,169,255,.07), transparent 56px); }
-  .bookcard.crypto { border-top: 1px solid rgba(255,184,77,.6); background-image: linear-gradient(180deg, rgba(255,184,77,.07), transparent 56px); }
   header { border-bottom: 1px solid var(--edge); }
   .tabs button { border-color: var(--edge); }
   .tabs button.on { border-color: var(--edge-hi); box-shadow: 0 0 8px -3px var(--blue); }
@@ -127,14 +124,14 @@
   .tape-item { font: 11px var(--mono); color: var(--dim); opacity: .55; padding: 0 16px; letter-spacing: .04em; }
   .tape-item b { font-weight: 600; color: var(--text); opacity: .8; }
   .tape-item.held { opacity: .9; }
-  .tape-item.crypto b { color: var(--amber); } .tape-item.stock b { color: var(--blue); }
+  .tape-item.stock b { color: var(--blue); }
   .tape-sep { color: var(--dim); opacity: .3; }
   @keyframes tapeScroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 
   .pipe { display: grid; gap: 8px; }
   .lane { display: flex; align-items: stretch; gap: 6px; }
   .lanehead { flex: 0 0 62px; font: 600 10px var(--mono); letter-spacing: .1em; display: flex; align-items: center; }
-  .lanehead.stocks { color: var(--blue); } .lanehead.crypto { color: var(--amber); }
+  .lanehead.stocks { color: var(--blue); }
   .pbox { flex: 1 1 0; min-width: 0; border: 1px solid var(--edge); border-radius: 8px; padding: 8px 10px; background: rgba(11,15,20,.45); transition: border-color .4s, box-shadow .4s, background .4s; }
   .pbox .pt { display: flex; justify-content: space-between; align-items: center; gap: 6px; font: 600 10px var(--mono); letter-spacing: .06em; color: var(--dim); }
   .pbox .ps { font: 600 9px var(--mono); padding: 1px 6px; border-radius: 99px; border: 1px solid var(--edge); color: var(--dim); }
@@ -189,9 +186,9 @@
     border: 1px solid var(--edge);
     box-shadow: 0 10px 30px -18px rgba(0,0,0,.9), inset 0 1px 0 rgba(160,190,255,.05);
   }
-  .bookcard.stocks, .bookcard.crypto { background-image: none; }
+  .bookcard.stocks { background-image: none; }
   /* accent lines: neon by the book's day P&L (fallback identity tint if flat) */
-  .bookcard.stocks, .bookcard.crypto { position: relative; border-top: 1px solid rgba(111,179,255,.35); }
+  .bookcard.stocks { position: relative; border-top: 1px solid rgba(111,179,255,.35); }
   .bookcard::before {
     content: ""; position: absolute; left: 14px; right: 14px; top: -1px; height: 2px; border-radius: 2px;
     background: linear-gradient(90deg, transparent, var(--blue), transparent); opacity: .8;
@@ -222,7 +219,7 @@
   .ev, .sweeps .sw { border-top-color: rgba(96,148,255,.10); }
   .tape { background: rgba(11,21,43,.6); border-bottom: 1px solid var(--edge); }
   .tape-item b { color: var(--text); }
-  .tape-item.crypto b { color: #ffc25c; } .tape-item.stock b { color: #6fb3ff; }
+  .tape-item.stock b { color: #6fb3ff; }
 
   .pbox, .sigline { background: rgba(17,31,61,.55); border-color: var(--edge); }
   .pbox.on { background: color-mix(in srgb, var(--pc) 9%, rgba(17,31,61,.6)); box-shadow: 0 0 14px -5px var(--pc), inset 0 0 10px -6px var(--pc); }
@@ -231,8 +228,8 @@
   .learn .st.weak { color: #9fb0cf; }
   .badge.win { background: var(--green); box-shadow: 0 0 8px rgba(52,245,164,.5); }
   .badge.loss { background: var(--red); box-shadow: 0 0 8px rgba(255,77,109,.5); }
-  .tag.trade, .tag.fallback, .tag.crypto_trade, .tag.crypto_fallback { text-shadow: 0 0 6px rgba(52,245,164,.45); }
-  .tag.blocked, .tag.halted, .tag.error, .tag.crypto_blocked, .tag.crypto_halt, .tag.crypto_error { text-shadow: 0 0 6px rgba(255,77,109,.45); }
+  .tag.trade, .tag.fallback { text-shadow: 0 0 6px rgba(52,245,164,.45); }
+  .tag.blocked, .tag.halted, .tag.error { text-shadow: 0 0 6px rgba(255,77,109,.45); }
 
   .tabs button { border-color: var(--edge); }
   .tabs button.on { color: var(--text); border-color: rgba(111,179,255,.55); box-shadow: 0 0 8px -2px rgba(111,179,255,.6), inset 0 0 6px rgba(111,179,255,.12); }
@@ -268,10 +265,7 @@
   <span id="mode" class="pill c-blue">PAPER</span>
   <span id="market" class="pill c-dim">MARKET —</span>
   <span id="agent" class="pill c-dim">AGENT —</span>
-  <span id="crypto" class="pill c-dim">CRYPTO —</span>
   <div class="controls">
-    <button id="resume" title="Let the crypto engine open new positions again">RESUME CRYPTO</button>
-    <button id="killCrypto" title="Close crypto positions and pause new crypto entries">CLOSE CRYPTO</button>
     <button id="kill" title="Close every position now">CLOSE ALL</button>
   </div>
 </header>
@@ -284,21 +278,10 @@
         <h2><span>STOCKS PAPER BALANCE</span><span class="pill c-dim" id="bookStocksStatus">—</span></h2>
         <div class="empty">Waiting for the stocks book…</div>
       </div>
-      <div class="bookcard crypto" id="bookCrypto">
-        <h2><span>CRYPTO PAPER BALANCE</span><span class="pill c-dim" id="bookCryptoStatus">—</span></h2>
-        <div class="empty">Waiting for the crypto book…</div>
-      </div>
     </div>
     <div class="books charts" id="equityCharts">
       <div class="bookcard stocks chartcard" id="chartStocks" data-book="stocks">
         <h2><span>STOCKS EQUITY</span><span class="tabs rangebar"><button data-range="1H">1H</button><button data-range="1D" class="on">1D</button><button data-range="7D">7D</button><button data-range="ALL">ALL</button></span></h2>
-        <div class="eqhead"><span class="eqnow">—</span><span class="eqdelta">—</span></div>
-        <div class="eqchart"><svg class="eqsvg" viewBox="0 0 600 200"></svg><div class="eqtip"></div></div>
-        <div class="axis"><span class="eqax0"></span><span class="eqax1"></span></div>
-        <div class="limits eqstatus">Waiting for the first equity snapshot…</div>
-      </div>
-      <div class="bookcard crypto chartcard" id="chartCrypto" data-book="crypto">
-        <h2><span>CRYPTO EQUITY</span><span class="tabs rangebar"><button data-range="1H">1H</button><button data-range="1D" class="on">1D</button><button data-range="7D">7D</button><button data-range="ALL">ALL</button></span></h2>
         <div class="eqhead"><span class="eqnow">—</span><span class="eqdelta">—</span></div>
         <div class="eqchart"><svg class="eqsvg" viewBox="0 0 600 200"></svg><div class="eqtip"></div></div>
         <div class="axis"><span class="eqax0"></span><span class="eqax1"></span></div>
@@ -327,15 +310,8 @@
       <div><div class="k">Last 30 days</div><div class="v" id="month">—</div></div>
       <div><div class="k">Cash</div><div class="v" id="cash">—</div></div>
       <div><div class="k">Buying power</div><div class="v" id="bp">—</div></div>
-      <div><div class="k">Crypto today</div><div class="v" id="cryptoPnl">—</div></div>
       <div><div class="k">Exposure</div><div class="v" id="exposure">—</div></div>
     </div>
-  </section>
-
-  <section class="panel wide">
-    <h2>CRYPTO 24/7 <span class="c-dim" id="cryptoMeta"></span></h2>
-    <div class="grid" id="cryptoStats"></div>
-    <div class="limits" id="cryptoLimits"></div>
   </section>
 
   <section class="panel wide">
@@ -360,17 +336,12 @@
   </section>
 
   <section class="panel wide">
-    <h2>CRYPTO POSITIONS</h2>
-    <div id="cryptoPositions" class="empty">No crypto open</div>
-  </section>
-
-  <section class="panel wide">
     <h2>CLOSED TRADES</h2>
     <div id="trades" class="empty">No completed trades yet</div>
   </section>
 
   <section class="panel wide">
-    <h2>PER-SETUP P&amp;L <span class="c-dim">stocks and crypto</span></h2>
+    <h2>PER-SETUP P&amp;L <span class="c-dim">stocks</span></h2>
     <div class="grid" id="setupOverall"></div>
     <div id="setupPnl" class="empty">No setup-tagged closes yet</div>
   </section>
@@ -380,10 +351,6 @@
     <div id="feed" class="empty">Waiting for the agent…</div>
   </section>
 
-  <section class="panel wide">
-    <h2>CRYPTO FEED</h2>
-    <div id="cryptoFeed" class="empty">Waiting for the crypto engine…</div>
-  </section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -403,6 +370,9 @@ const priceText = n => {
   return v.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: digits});
 };
 let range = "today", last = null;
+// Stocks-only dashboard: the crypto book is not shown.
+const isCryptoSym = sym => String(sym || "").includes("/");
+const isCryptoEvent = e => String((e && e.type) || "").startsWith("crypto_") || (e && e.asset_class === "crypto") || (e && e.mode === "crypto") || isCryptoSym(e && e.symbol);
 
 function statGrid(s) {
   const pf = s.profit_factor == null ? (s.count ? "∞" : "—") : s.profit_factor.toFixed(2);
@@ -441,7 +411,7 @@ function renderLearning(L) {
   if (L.error) { box.innerHTML = `<div class="empty">Learning unavailable: ${esc(L.error)}</div>`; return; }
   const books = L.books || {};
   const cards = [];
-  for (const name of ["stocks", "crypto"]) {
+  for (const name of ["stocks"]) {
     const b = books[name];
     if (!b) continue;
     const label = st => name === "crypto"
@@ -454,13 +424,13 @@ function renderLearning(L) {
       <h3 style="margin-top:8px">ADAPTING</h3>${gates ? "<ul>" + gates + "</ul>" : '<div class="c-dim">Nothing paused or sized down</div>'}
       ${kellyHtml(L.kelly, name)}</div>`);
   }
-  const lessons = (L.lessons || []).map(l => `<li>${esc(l.text)} <span class="c-dim">(${esc(l.symbol)} ${esc(l.setup)}, ${usd(l.pnl || 0, true)})</span></li>`).join("");
-  const rev = L.last_review;
+  const lessons = (L.lessons || []).filter(l => !isCryptoSym(l.symbol) && l.book !== "crypto" && l.mode !== "crypto").map(l => `<li>${esc(l.text)} <span class="c-dim">(${esc(l.symbol)} ${esc(l.setup)}, ${usd(l.pnl || 0, true)})</span></li>`).join("");
+  const rev = L.last_review ? Object.assign({}, L.last_review, {results: (L.last_review.results || []).filter(x => x.mode !== "crypto")}) : L.last_review;
   let revHtml = '<div class="c-dim">First nightly review runs after the 4:20 PM ET close.</div>';
   if (rev) {
     revHtml = `<div class="c-dim">${esc(rev.date)}</div><ul>` + (rev.results || []).map(x => `<li><b>${esc(x.mode)}</b>: ${x.accepted ? "changed" : "kept"} · ${esc(x.why || "")}</li>`).join("") + "</ul>";
   }
-  const tuned = Object.entries(L.tuned || {}).flatMap(([m, kv]) => Object.entries(kv || {}).map(([k, v]) => `${m} ${k}=${v}`));
+  const tuned = Object.entries(L.tuned || {}).filter(([m]) => m !== "crypto").flatMap(([m, kv]) => Object.entries(kv || {}).map(([k, v]) => `${m} ${k}=${v}`));
   cards.push(`<div class="lcard"><h3>LATEST LESSONS</h3>${lessons ? "<ul>" + lessons + "</ul>" : '<div class="c-dim">Lessons appear after the next closed trades.</div>'}
     <h3 style="margin-top:8px">NIGHTLY REVIEW</h3>${revHtml}
     ${tuned.length ? `<div class="c-dim" style="margin-top:6px">Active tweaks: ${esc(tuned.join(", "))}</div>` : ""}</div>`);
@@ -471,8 +441,8 @@ function renderLearning(L) {
 
 function renderSetupPnl(block) {
   const box = $("setupPnl"), overall = $("setupOverall");
-  const rows = (block && block.by_setup) || [];
-  const stats = (block && block.overall) || {};
+  const rows = ((block && block.by_setup) || []).filter(r => r.asset_class !== "crypto");
+  const stats = rows.length === ((block && block.by_setup) || []).length ? ((block && block.overall) || {}) : stockSetupOverall(rows);
   if (!rows.length) {
     box.className = "empty";
     box.textContent = "No setup-tagged closes yet";
@@ -499,6 +469,18 @@ function renderSetupPnl(block) {
     <td class="down">${usd(-(r.max_drawdown || 0))}</td></tr>`).join("") + `</table>`;
 }
 
+function stockSetupOverall(rows) {
+  // Recompute the overall tiles from stock rows only when crypto rows were dropped.
+  const trades = rows.reduce((a, r) => a + Number(r.trades || 0), 0);
+  const wins = rows.reduce((a, r) => a + Number(r.wins || 0), 0);
+  const net = rows.reduce((a, r) => a + Number(r.net_pnl || 0), 0);
+  const gw = rows.reduce((a, r) => a + Number(r.wins || 0) * Number(r.avg_win || 0), 0);
+  const gl = rows.reduce((a, r) => a + Number(r.losses || 0) * Math.abs(Number(r.avg_loss || 0)), 0);
+  const rsum = rows.reduce((a, r) => a + Number(r.avg_r || 0) * Number(r.trades || 0), 0);
+  return {trades, win_rate: trades ? wins / trades * 100 : 0, net_pnl: net, expectancy: trades ? net / trades : 0,
+    profit_factor: gl ? gw / gl : null, avg_r: trades ? rsum / trades : 0,
+    max_drawdown: Math.max(0, ...rows.map(r => Number(r.max_drawdown || 0)))};
+}
 function pctText(n) { return (n > 0 ? "+" : "") + Number(n || 0).toFixed(2) + "%"; }
 function bookStatusClass(status) {
   const s = String(status || "").toLowerCase();
@@ -508,8 +490,8 @@ function bookStatusClass(status) {
   return "c-dim";
 }
 function renderBook(name, b) {
-  const box = $(name === "stocks" ? "bookStocks" : "bookCrypto");
-  const title = name === "stocks" ? "STOCKS PAPER BALANCE" : "CRYPTO PAPER BALANCE";
+  const box = $("bookStocks");
+  const title = "STOCKS PAPER BALANCE";
   if (!b) {
     box.innerHTML = '<h2><span>' + title + '</span></h2><div class="empty">Virtual books are off (VIRTUAL_BOOKS_ENABLED=0) or Alpaca has not answered yet.</div>';
     return;
@@ -563,12 +545,12 @@ function renderBooks(books) {
   const recon = $("bookRecon");
   renderEquityCharts(books);
   if (!books || books.error) {
-    renderBook("stocks", null); renderBook("crypto", null);
+    renderBook("stocks", null);
     recon.textContent = books && books.error ? "Virtual books error: " + books.error : "";
     return;
   }
-  renderBook("stocks", books.stocks); renderBook("crypto", books.crypto);
-  for (const nm of ["stocks", "crypto"]) { const bb = books[nm] || {}; const d = Number(bb.day_pnl); for (const el of [$(nm === "stocks" ? "bookStocks" : "bookCrypto")]) { if (!el) continue; el.classList.remove("tone-up", "tone-down"); if (d > 0) el.classList.add("tone-up"); else if (d < 0) el.classList.add("tone-down"); } }
+  renderBook("stocks", books.stocks);
+  for (const nm of ["stocks"]) { const bb = books[nm] || {}; const d = Number(bb.day_pnl); for (const el of [$(nm === "stocks" ? "bookStocks" : "bookCrypto")]) { if (!el) continue; el.classList.remove("tone-up", "tone-down"); if (d > 0) el.classList.add("tone-up"); else if (d < 0) el.classList.add("tone-down"); } }
   const r = books.reconciliation || {};
   if (r.alpaca_equity == null) { recon.textContent = ""; return; }
   const drift = Number(r.unexplained_drift != null ? r.unexplained_drift : r.drift || 0);
@@ -576,7 +558,8 @@ function renderBooks(books) {
   const pend = r.reset_pending ? ' · <span class="warn">book rebuild waiting: ' + esc(r.reset_pending.reason || "") + "</span>" : "";
   const moved = r.account_changed ? ' · <span class="warn">Alpaca account changed; set VIRTUAL_BOOKS_RESET_TOKEN to rebuild the books</span>' : "";
   const vaults = r.combined_vault != null ? " (trading " + usd(r.combined_trading_equity) + " + vaults " + usd(r.combined_vault) + ")" : "";
-  recon.innerHTML = "Stocks " + usd(books.stocks.equity) + " + Crypto " + usd(books.crypto.equity) + " = " + usd(r.combined_virtual_equity) + vaults +
+  const stockVault = books.stocks && books.stocks.vault_balance != null ? " (trading " + usd(books.stocks.trading_equity) + " + vault " + usd(books.stocks.vault_balance) + ")" : "";
+  recon.innerHTML = "Stocks " + usd(books.stocks ? books.stocks.equity : 0) + stockVault +
     " · Alpaca " + usd(r.alpaca_equity) + ' · <span class="' + (warn ? "warn" : "") + '">drift ' + usd(drift, true) + "</span>" +
     (Math.abs(r.allocation_gap || 0) >= 0.01 ? " · allocation gap " + usd(r.allocation_gap, true) : "") +
     (r.initialized_at ? " · split since " + esc(etDayTime(Date.parse(r.initialized_at))) + " ET" : "") + pend + moved;
@@ -588,13 +571,13 @@ const EQ_LABEL = {"1H": "past hour", "1D": "past day", "7D": "past 7 days", "ALL
 const EQ_COLOR = {up: "#34f5a4", down: "#ff4d6d", entry: "#6fb3ff", flat: "#7f95bd"};
 const EQ_PAD = {l: 8, r: 12, t: 16, b: 16};
 const EQ_H = 200;
-const eqCard = {stocks: "chartStocks", crypto: "chartCrypto"};
+const eqCard = {stocks: "chartStocks"};
 function eqSavedRange(name) {
   try { const v = localStorage.getItem("eqRange:" + name); if (v && EQ_SPAN[v]) return v; } catch (e) {}
   return "1D";
 }
 const eqState = {};
-["stocks", "crypto"].forEach(n => { eqState[n] = {range: eqSavedRange(n), chart: null, geo: null, over: false, cx: 0, cy: 0}; });
+["stocks"].forEach(n => { eqState[n] = {range: eqSavedRange(n), chart: null, geo: null, over: false, cx: 0, cy: 0}; });
 const etFmt = (ms, o) => new Intl.DateTimeFormat("en-US", Object.assign({timeZone: "America/New_York"}, o)).format(new Date(ms));
 const etClock = ms => etFmt(ms, {hour: "numeric", minute: "2-digit"});
 const etDayTime = ms => etFmt(ms, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
@@ -819,13 +802,13 @@ function eqLeave(name) {
   const c = root.querySelector(".eqcross"); if (c) c.style.display = "none";
 }
 function renderEquityCharts(books) {
-  ["stocks", "crypto"].forEach(name => {
+  ["stocks"].forEach(name => {
     const b = books && !books.error ? books[name] : null;
     eqState[name].chart = b && b.chart ? b.chart : null;
     drawEquity(name);
   });
 }
-["stocks", "crypto"].forEach(name => {
+["stocks"].forEach(name => {
   const root = $(eqCard[name]), svg = root.querySelector(".eqsvg"), st = eqState[name];
   root.querySelectorAll(".rangebar button").forEach(b => b.addEventListener("click", () => {
     st.range = b.dataset.range;
@@ -840,7 +823,7 @@ function renderEquityCharts(books) {
   svg.addEventListener("touchend", () => eqLeave(name));
 });
 let eqResizeTimer = null;
-window.addEventListener("resize", () => { clearTimeout(eqResizeTimer); eqResizeTimer = setTimeout(() => { drawEquity("stocks"); drawEquity("crypto"); }, 150); });
+window.addEventListener("resize", () => { clearTimeout(eqResizeTimer); eqResizeTimer = setTimeout(() => { drawEquity("stocks"); }, 150); });
 
 function drawCurve() {
   const pts = (last && (range === "today" ? last.equity_today : last.equity_month)) || [];
@@ -936,7 +919,7 @@ function renderPipeline() {
     return;
   }
   const lag = Math.max(0, (Date.now() - pipeAt) / 1000);
-  const lanes = {stocks: [], crypto: []};
+  const lanes = {stocks: []};
   p.stages.forEach(st => {
     const age = st.age_s == null ? null : st.age_s + lag;
     const on = age != null && age <= PIPE_ACTIVE_S;
@@ -945,14 +928,16 @@ function renderPipeline() {
     pipeSeen[st.id] = key;
     const kind = PIPE_KIND[st.id.split("_")[1]] || "";
     const meta = st.last_ts ? (on ? "" : "last ") + ageText(age) + (st.count_1h ? " · " + st.count_1h + " in the past hour" : "") : "no events yet";
+    if (!lanes[st.book]) return;
     lanes[st.book].push('<div class="pbox ' + kind + (on ? " on" : "") + (fresh ? " fresh" : "") + '" title="' + esc(st.module + " · " + st.types.join(", ")) + '">' +
       '<div class="pt"><span>' + esc(st.label) + '</span><span class="ps">' + (on ? "ACTIVE" : "IDLE") + "</span></div>" +
       '<div class="pd">' + esc(st.detail || "—") + "</div>" +
       '<div class="pm">' + esc(meta) + "</div></div>");
   });
-  box.innerHTML = ["stocks", "crypto"].map(b => lanes[b].length
+  box.innerHTML = ["stocks"].map(b => lanes[b].length
     ? '<div class="lane"><div class="lanehead ' + b + '">' + b.toUpperCase() + "</div>" + lanes[b].join('<span class="parrow">›</span>') + "</div>" : "").join("");
-  const sg = p.signal;
+  let sg = p.signal;
+  if (sg && sg.book === "crypto") sg = null;
   if (!sg) {
     line.innerHTML = '<span class="sg">&gt;</span><span class="sm">no bot decision logged yet</span><span class="cur"></span>';
   } else {
@@ -968,10 +953,8 @@ setInterval(() => safe("pipeline tick", renderPipeline), 5000);
 function renderTape(s) {
   const held = {};
   (s.positions || []).forEach(p => { held[String(p.symbol).replace("/", "")] = Number(p.unrealized_pnl_pct || 0); });
-  ((s.crypto && s.crypto.positions) || []).forEach(p => { held[String(p.symbol).replace("/", "")] = Number(p.unrealized_pnl_pct || 0); });
   const items = [];
-  (s.watchlist || []).forEach(sym => items.push({sym: sym, kind: "stock"}));
-  ((s.crypto && s.crypto.watchlist) || []).forEach(sym => items.push({sym: sym, kind: "crypto"}));
+  (s.watchlist || []).filter(sym => !isCryptoSym(sym)).forEach(sym => items.push({sym: sym, kind: "stock"}));
   if (!items.length) { $("tape").style.display = "none"; return; }
   $("tape").style.display = "";
   const html = items.map(it => {
@@ -998,12 +981,6 @@ async function refresh() {
   const ag = s.agent || {};
   $("agent").textContent = ag.running ? "STOCKS RUNNING" : ag.crashed ? "STOCKS STOPPED" : "STOCKS OFF";
   $("agent").className = "pill " + (ag.running ? "c-green" : "c-red");
-  const cr = s.crypto || {};
-  const cryptoLabel = !cr.enabled ? "CRYPTO OFF" : cr.status === "halted" ? "CRYPTO HALTED" : cr.status === "paused" ? "CRYPTO PAUSED" : cr.running ? "CRYPTO 24/7" : "CRYPTO STARTING";
-  $("crypto").textContent = cryptoLabel;
-  $("crypto").className = "pill " + (!cr.enabled || cr.status === "halted" ? "c-red" : cr.status === "paused" ? "c-amber" : cr.running ? "c-green" : "c-dim");
-  $("resume").style.display = cr.enabled && cr.paused ? "" : "none";
-  $("killCrypto").style.display = cr.enabled ? "" : "none";
   $("updated").textContent = "updated " + new Date().toLocaleTimeString([], {hour: "numeric", minute: "2-digit", second: "2-digit"});
 
   if (s.account) {
@@ -1014,10 +991,8 @@ async function refresh() {
     if (m.length) { const ch = a.equity - m[0].equity; $("month").textContent = `${usd(ch, true)} (${(ch / m[0].equity * 100).toFixed(2)}%)`; $("month").className = "v " + cls(ch); }
   }
   const exp = s.exposure || {};
-  $("cryptoPnl").textContent = `${usd(exp.crypto_day_pnl || 0, true)} (${Number(exp.crypto_day_pnl_pct || 0).toFixed(2)}%)`;
-  $("cryptoPnl").className = "v " + cls(exp.crypto_day_pnl || 0);
   if (exp.combined != null) {
-    const bits = `S ${usd(exp.equity || 0)} · C ${usd(exp.crypto || 0)}`;
+    const bits = usd(exp.equity || 0);
     $("exposure").textContent = exp.combined_pct != null ? `${bits} · ${exp.combined_pct.toFixed(0)}%` : bits;
   }
   if (s.stats) { $("statsToday").innerHTML = statGrid(s.stats.today); $("statsAll").innerHTML = statGrid(s.stats.all_time); }
@@ -1025,43 +1000,22 @@ async function refresh() {
   const names = (s.watchlist || []).join(" ");
   const gross = L.gross_pct != null ? ` · ${L.gross_pct}% gross` : "";
   $("limits").textContent = `Stocks: ${L.max_position_pct}% per position · ${L.max_positions} positions${gross} · ${L.max_trades} new opens/day · stops at -${L.daily_loss_pct}% · ${(s.aggression || "").toUpperCase()} · longs and shorts${names ? " · " + names : ""}`;
-  const cl = cr.limits || {};
-  const cryptoNames = (cr.watchlist || []).join(" ");
-  $("cryptoMeta").textContent = cr.last && cr.last.at ? "last cycle " + String(cr.last.at).slice(11, 19) : "";
-  const cryptoItems = [
-    ["Status", cryptoLabel.replace("CRYPTO ", ""), ""],
-    ["Cycle", cr.cycle_minutes ? cr.cycle_minutes + " min" : "—", ""],
-    ["Opens today", cl.max_trades > 0 ? `${cr.trades_today || 0}/${cl.max_trades}` : `${cr.trades_today || 0} unlimited`, ""],
-    ["Day P&L", usd(cr.day_pnl || 0, true), cls(cr.day_pnl || 0)],
-    ["Exposure", usd(cr.exposure || 0), ""],
-    ["Open", String(cr.open_positions || 0), ""],
-  ];
-  $("cryptoStats").innerHTML = cryptoItems.map(([k, v, c]) => `<div><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join("");
-  $("cryptoLimits").textContent = cr.enabled
-    ? `Crypto is long-only and runs 24/7, including nights and weekends. ${cl.bar_minutes || 15}-min signals · stop ${cl.min_stop_pct || 1.5}–${cl.max_stop_pct || 3}% · ${cl.min_reward_risk || 2}R min · trail after +${cl.trail_arm_pct || 1.25}% · ${cl.cooldown_minutes || 30}m cooldown · ${cl.max_position_pct}% per pair · ${cl.max_positions} positions · ${cl.gross_pct}% gross · ${cl.max_trades > 0 ? cl.max_trades + " opens/ET day" : "no daily open cap"} · ${cl.entries_per_cycle} new names/cycle · halt -${cl.daily_loss_pct}% of equity · min ${usd(cl.min_notional || 1)} · ${cr.halted_reason || cr.last && cr.last.note || ""}${cryptoNames ? " · " + cryptoNames : ""}`
-    : "Crypto engine is off (CRYPTO_ENABLED=false).";
 
-  const pos = s.positions || [];
+  const pos = (s.positions || []).filter(p => !(p.asset_class === "crypto" || isCryptoSym(p.symbol)));
   $("positions").className = pos.length ? "scroll" : "empty";
-  const bookOf = p => (p.asset_class === "crypto" || String(p.symbol || "").includes("/")) ? "CRYPTO" : "STOCK";
-  $("positions").innerHTML = pos.length ? `<table><tr><th>Book</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Now</th><th>Value</th><th>P&amp;L</th></tr>` +
+  $("positions").innerHTML = pos.length ? `<table><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>Now</th><th>Value</th><th>P&amp;L</th></tr>` +
     pos.map(p => {
       const short = p.side === "short" || p.qty < 0;
-      return `<tr><td class="book">${bookOf(p)}</td><td>${p.symbol}</td><td class="${short ? "down" : "up"}">${short ? "SHORT" : "LONG"}</td><td>${qtyText(p.qty)}</td><td>${priceText(p.avg_entry)}</td><td>${priceText(p.price)}</td><td>${usd(Math.abs(p.market_value))}</td>
+      return `<tr><td>${p.symbol}</td><td class="${short ? "down" : "up"}">${short ? "SHORT" : "LONG"}</td><td>${qtyText(p.qty)}</td><td>${priceText(p.avg_entry)}</td><td>${priceText(p.price)}</td><td>${usd(Math.abs(p.market_value))}</td>
       <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl, true)} (${Number(p.unrealized_pnl_pct || 0).toFixed(1)}%)</td></tr>`;
     }).join("") + `</table>` : "None open";
 
-  const cpos = cr.positions || [];
-  $("cryptoPositions").className = cpos.length ? "scroll" : "empty";
-  $("cryptoPositions").innerHTML = cpos.length ? `<table><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>Now</th><th>Stop</th><th>Target</th><th>Value</th><th>P&amp;L</th></tr>` +
-    cpos.map(p => `<tr><td>${p.symbol}</td><td>${qtyText(p.qty)}</td><td>${priceText(p.avg_entry)}</td><td>${priceText(p.price)}</td><td>${priceText(p.stop)}</td><td>${priceText(p.target)}</td><td>${usd(Math.abs(p.market_value || 0))}</td>
-      <td class="${cls(p.unrealized_pnl)}">${usd(p.unrealized_pnl || 0, true)} (${Number(p.unrealized_pnl_pct || 0).toFixed(1)}%)</td></tr>`).join("") + `</table>` : "No crypto open";
 
   renderSetupPnl(s.setup_pnl);
   try { renderLearning(s.learning); } catch (e) { console.error(e); }
   renderBooks(s.books);
 
-  const tr = (s.stats && s.stats.trades) || [];
+  const tr = ((s.stats && s.stats.trades) || []).filter(t => !isCryptoSym(t.symbol));
   $("trades").className = tr.length ? "scroll" : "empty";
   $("trades").innerHTML = tr.length ? `<table><tr><th>Symbol</th><th>Side</th><th>Closed</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Held</th><th>Result</th><th>P&amp;L</th></tr>` +
     tr.map(t => `<tr><td>${t.symbol}</td><td class="${t.side === "short" ? "down" : ""}">${t.side === "short" ? "SHORT" : "LONG"}</td><td>${t.closed}</td><td>${t.qty}</td><td>${t.entry.toFixed(2)}</td><td>${t.exit.toFixed(2)}</td>
@@ -1069,27 +1023,17 @@ async function refresh() {
 
   drawCurve();
   const ev = (s.events || []).slice().reverse();
-  const equityEv = ev.filter(e => !String(e.type || "").startsWith("crypto_"));
-  const cryptoEv = ev.filter(e => String(e.type || "").startsWith("crypto_"));
+  const equityEv = ev.filter(e => !isCryptoEvent(e));
   $("feed").className = equityEv.length ? "" : "empty";
   $("feed").innerHTML = equityEv.length ? feedHtml(equityEv) : "Waiting for the agent…";
-  $("cryptoFeed").className = cryptoEv.length ? "" : "empty";
-  $("cryptoFeed").innerHTML = cryptoEv.length ? feedHtml(cryptoEv) : "Waiting for the crypto engine…";
 }
 
 document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
   range = b.dataset.r; document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b)); drawCurve();
 });
 $("kill").onclick = async () => {
-  if (!confirm("Close every open position, stocks and crypto, and pause new crypto entries?")) return;
+  if (!confirm("Close every open stock position?")) return;
   await fetch("/api/flatten", {method: "POST"}); refresh();
-};
-$("killCrypto").onclick = async () => {
-  if (!confirm("Close crypto positions and pause new crypto entries? Stocks stay open.")) return;
-  await fetch("/api/flatten/crypto", {method: "POST"}); refresh();
-};
-$("resume").onclick = async () => {
-  await fetch("/api/crypto/resume", {method: "POST"}); refresh();
 };
 refresh(); setInterval(refresh, 10000);
 </script>
