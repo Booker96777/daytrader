@@ -249,6 +249,17 @@
     border: 1px solid rgba(96,148,255,.08);
   }
   svg.eqsvg path.eqcore { filter: drop-shadow(0 0 1.5px rgba(255,225,86,.25)); }
+
+  /* Translucent candle tooltip: candles stay visible through the card */
+  .chartcard .eqtip {
+    background: rgba(6,12,26,.45);
+    border: 1px solid rgba(96,148,255,.25);
+    box-shadow: 0 0 12px -6px rgba(96,148,255,.35);
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+    color: #ffe156;
+    text-shadow: 0 1px 3px rgba(0,0,0,.95), 0 0 2px rgba(0,0,0,.9);
+    pointer-events: none;
+  }
 </style>
 </head>
 <body>
@@ -792,7 +803,14 @@ function eqHover(name, clientX, clientY) {
   tip.innerHTML = eqTipHtml(g, hit);
   tip.style.display = "block";
   const px = hit.x / sx;
-  tip.style.left = Math.max(0, Math.min(px - tip.offsetWidth / 2, r.width - tip.offsetWidth)) + "px";
+  // Place the card beside the tapped candle (prefer the side with more room) so it doesn't sit on top of it.
+  const tw = tip.offsetWidth, gap = Math.max(10, g.slot * sx * 1.5);
+  const rightLeft = px + gap, leftLeft = px - gap - tw;
+  const roomRight = rightLeft + tw <= r.width, roomLeft = leftLeft >= 0;
+  let left;
+  if (px < r.width / 2) left = roomRight ? rightLeft : (roomLeft ? leftLeft : r.width - tw);
+  else left = roomLeft ? leftLeft : (roomRight ? rightLeft : 0);
+  tip.style.left = Math.max(0, Math.min(left, r.width - tw)) + "px";
 }
 function eqLeave(name) {
   const st = eqState[name], root = $(eqCard[name]);
