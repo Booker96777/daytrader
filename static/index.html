@@ -257,6 +257,58 @@
     text-shadow: 0 1px 3px rgba(0,0,0,.95), 0 0 2px rgba(0,0,0,.9);
     pointer-events: none;
   }
+  /* ==== Trade log: scrollable closed-trade P&L lines, dollar amount on the far right ==== */
+  .tl-panel { padding: 0; overflow: hidden; position: relative; }
+  .tl-head { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 12px 14px 10px; border-bottom: 1px solid var(--edge); background: rgba(17,31,61,.45); }
+  .tl-title { font: 600 11px var(--mono); letter-spacing: .1em; color: var(--text); white-space: nowrap; }
+  .tl-sum { font: 600 12px var(--mono); color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tl-sum .w { color: #34f5a4; text-shadow: 0 0 6px rgba(52,245,164,.35); } .tl-sum .l { color: #ff5c7a; }
+  .tl-sum .sep { opacity: .45; margin: 0 5px; }
+  .tl-filters { margin-left: auto; display: flex; gap: 4px; }
+  .tl-filters button { background: none; border: 1px solid var(--edge); color: var(--dim); font: 600 10px var(--mono); letter-spacing: .06em; padding: 3px 9px; border-radius: 99px; cursor: pointer; }
+  .tl-filters button:hover { border-color: var(--edge-hi); }
+  .tl-filters button.on { color: var(--text); border-color: rgba(111,179,255,.55); box-shadow: 0 0 8px -2px rgba(111,179,255,.6), inset 0 0 6px rgba(111,179,255,.12); }
+  .tl-cols, .tl-row { display: grid; grid-template-columns: 92px minmax(0, 1fr) 124px; gap: 14px; align-items: center; }
+  .tl-cols span { white-space: nowrap; }
+  .tl-cols { padding: 6px 22px 5px 15px; font: 600 9px var(--mono); letter-spacing: .1em; color: var(--dim); opacity: .8; border-bottom: 1px solid rgba(96,148,255,.08); }
+  .tl-cols span:last-child { text-align: right; }
+  .tl-scrollwrap { position: relative; }
+  .tl-scroll { height: 320px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; padding: 5px 16px 16px 6px;
+    -webkit-mask-image: linear-gradient(#000 calc(100% - 22px), transparent); mask-image: linear-gradient(#000 calc(100% - 22px), transparent); }
+  .tl-scroll::-webkit-scrollbar { display: none; }
+  .tl-bar { position: absolute; top: 6px; bottom: 8px; right: 5px; width: 5px; border-radius: 5px; background: rgba(111,179,255,.10); pointer-events: none; }
+  .tl-bar i { position: absolute; left: 0; right: 0; top: 0; border-radius: 5px; background: rgba(111,179,255,.55); box-shadow: 0 0 6px rgba(111,179,255,.35); display: block; }
+  .tl-row { position: relative; padding: 7px 14px 7px 12px; margin: 3px 0; border-radius: 7px; border-right: 4px solid transparent;
+    font: 13px var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tl-row.win { border-right-color: #34f5a4; background: linear-gradient(90deg, rgba(52,245,164,.01), rgba(52,245,164,.035) 45%, rgba(52,245,164,.14)); box-shadow: inset -6px 0 14px -10px rgba(52,245,164,.9); }
+  .tl-row.loss { border-right-color: #ff4d6d; background: linear-gradient(90deg, rgba(255,77,109,.01), rgba(255,77,109,.04) 45%, rgba(255,77,109,.15)); box-shadow: inset -6px 0 14px -10px rgba(255,77,109,.9); }
+  .tl-pnl { text-align: right; font: 700 18px var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  .tl-pnl.up { color: #34f5a4; text-shadow: 0 0 8px rgba(52,245,164,.55), 0 0 18px rgba(52,245,164,.22); }
+  .tl-pnl.down { color: #ff5c7a; text-shadow: 0 0 8px rgba(255,77,109,.55), 0 0 18px rgba(255,77,109,.22); }
+  .tl-desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .tl-desc .sym { font-weight: 600; font-size: 14px; color: #ffe156; letter-spacing: .02em; }
+  .tl-desc .tagx { color: #8fa6cf; font-size: 12px; margin-left: 8px; }
+  .tl-time { text-align: left; color: var(--dim); font-size: 11.5px; opacity: .85; }
+  .tl-empty { padding: 18px 14px; color: var(--dim); font: 12px var(--mono); }
+  .tl-foot { display: flex; justify-content: space-between; gap: 8px; padding: 7px 14px 9px; border-top: 1px solid var(--edge); font: 10px var(--mono); color: var(--dim); letter-spacing: .04em; }
+  @media (max-width: 520px) {
+    .tl-head { padding: 11px 12px 9px; }
+    .tl-filters { margin-left: 0; }
+    .tl-cols, .tl-row { grid-template-columns: 66px minmax(0, 1fr) 86px; gap: 4px; }
+    .tl-cols { padding-left: 12px; padding-right: 16px; }
+    .tl-row { padding: 7px 8px 7px 8px; }
+    .tl-time { letter-spacing: -.03em; }
+    .tl-pnl { font-size: 16px; }
+    .tl-desc .sym { font-size: 13px; }
+    .tl-desc .tagx { font-size: 10.5px; margin-left: 5px; letter-spacing: -.02em; }
+    .tl-time { font-size: 10.5px; }
+    .tl-scroll { height: 320px; padding-right: 12px; }
+  }
+  .tl-hshort { display: none; }
+  @media (max-width: 520px) { .tl-hfull { display: none; } .tl-hshort { display: inline; } }
+  /* the old closed-trades table is replaced by the Trade Log */
+  #closedTradesPanel { display: none !important; }
+
 </style>
 </head>
 <body>
@@ -335,9 +387,18 @@
     <div id="positions" class="empty">None open</div>
   </section>
 
-  <section class="panel wide">
-    <h2>CLOSED TRADES</h2>
-    <div id="trades" class="empty">No completed trades yet</div>
+  <section class="panel wide tl-panel" id="tradeLogPanel" aria-label="Trade log">
+    <div class="tl-head">
+      <span class="tl-title">TRADE LOG</span>
+      <span class="tl-sum" id="tradeLogSum">—</span>
+      <span class="tl-filters" id="tradeLogFilters" role="group" aria-label="Filter trades">
+        <button data-f="all" class="on">ALL</button><button data-f="wins">WINS</button><button data-f="losses">LOSSES</button>
+      </span>
+    </div>
+    <div class="tl-cols"><span><span class="tl-hfull">CLOSED (ET)</span><span class="tl-hshort">TIME</span></span><span>TRADE</span><span>P&amp;L</span></div>
+    <div class="tl-scrollwrap"><div class="tl-scroll" id="tradeLog" tabindex="0"><div class="tl-empty">Waiting for closed trades…</div></div>
+    <div class="tl-bar" id="tradeLogBar" aria-hidden="true"><i></i></div></div>
+    <div class="tl-foot"><span id="tradeLogFoot"></span><span>scroll for older trades ↓</span></div>
   </section>
 
   <section class="panel wide">
@@ -1015,11 +1076,7 @@ async function refresh() {
   try { renderLearning(s.learning); } catch (e) { console.error(e); }
   renderBooks(s.books);
 
-  const tr = ((s.stats && s.stats.trades) || []).filter(t => !isCryptoSym(t.symbol));
-  $("trades").className = tr.length ? "scroll" : "empty";
-  $("trades").innerHTML = tr.length ? `<table><tr><th>Symbol</th><th>Side</th><th>Closed</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Held</th><th>Result</th><th>P&amp;L</th></tr>` +
-    tr.map(t => `<tr><td>${t.symbol}</td><td class="${t.side === "short" ? "down" : ""}">${t.side === "short" ? "SHORT" : "LONG"}</td><td>${t.closed}</td><td>${t.qty}</td><td>${t.entry.toFixed(2)}</td><td>${t.exit.toFixed(2)}</td>
-      <td>${Math.round(t.minutes)}m</td><td><span class="badge ${t.pnl > 0 ? "win" : "loss"}">${t.pnl > 0 ? "WIN" : "LOSS"}</span></td><td class="${cls(t.pnl)}">${usd(t.pnl, true)} (${t.pnl_pct.toFixed(1)}%)</td></tr>`).join("") + `</table>` : "No completed trades yet";
+  try { renderTradeLog(s); } catch (e) { console.error(e); }
 
   drawCurve();
   const ev = (s.events || []).slice().reverse();
@@ -1035,6 +1092,133 @@ $("kill").onclick = async () => {
   if (!confirm("Close every open stock position?")) return;
   await fetch("/api/flatten", {method: "POST"}); refresh();
 };
+// ---- Trade log: one line per closed stock trade, green win / red loss ----
+const TL_MONTHS = {Jan:0, Feb:1, Mar:2, Apr:3, May:4, Jun:5, Jul:6, Aug:7, Sep:8, Oct:9, Nov:10, Dec:11};
+const TL_EXIT_WORDS = ["eod", "target", "stop", "trail", "halt", "manual", "flatten"];
+let tradeLogFilter = "all";
+let tradeLogRows = [];
+let tradeLogState = {};
+
+function tlFmtTime(ms) {
+  const parts = new Intl.DateTimeFormat("en-US", {timeZone: "America/New_York", month: "2-digit", day: "2-digit", hour: "numeric", minute: "2-digit", hour12: true}).formatToParts(new Date(ms));
+  const g = t => (parts.find(p => p.type === t) || {}).value || "";
+  return g("month") + "/" + g("day") + " " + g("hour") + ":" + g("minute") + g("dayPeriod").toLowerCase().charAt(0);
+}
+function tlHeld(min) {
+  if (min == null || !isFinite(min)) return "";
+  min = Math.round(min);
+  if (min < 60) return min + "m";
+  const h = Math.floor(min / 60), m = min % 60;
+  return h + "h" + (m ? String(m).padStart(2, "0") : "");
+}
+// Exit fills from the stocks book's fill markers, grouped into one closed trade per symbol per minute.
+function tlFromMarkers(s) {
+  const chart = s.books && s.books.stocks && s.books.stocks.chart;
+  const marks = ((chart && chart.markers) || []).filter(m => m && m.ts && !isCryptoSym(m.symbol))
+    .map(m => Object.assign({}, m, {ms: Date.parse(m.ts)})).filter(m => isFinite(m.ms)).sort((a, b) => a.ms - b.ms);
+  if (!marks.length) return [];
+  const pos = {};      // symbol -> signed qty still held
+  const opened = {};   // symbol -> entry time of the currently open position
+  const groups = new Map();
+  for (const m of marks) {
+    const q = Math.abs(Number(m.qty) || 0);
+    const delta = (m.side === "buy") ? q : -q;   // sell and sell_short both reduce / open short
+    const before = pos[m.symbol] || 0;
+    if (m.kind === "entry") {
+      if (Math.abs(before) < 1e-9) opened[m.symbol] = m.ms;
+      pos[m.symbol] = before + delta;
+      continue;
+    }
+    pos[m.symbol] = before + delta;
+    if (Math.abs(pos[m.symbol]) < 1e-6) pos[m.symbol] = 0;
+    if (m.pnl == null) continue;
+    const key = m.symbol + "|" + tlFmtTime(m.ms) + "|" + new Date(m.ms).toISOString().slice(0, 10);
+    let g = groups.get(key);
+    if (!g) {
+      const reason = String(m.reason || "").trim().toLowerCase();
+      g = {ms: m.ms, symbol: m.symbol, side: m.side === "buy" ? "short" : "long", pnl: 0,
+           setup: m.setup && m.setup !== "unknown" ? m.setup : "", exit: TL_EXIT_WORDS.includes(reason) ? reason : "",
+           opened: opened[m.symbol] != null ? opened[m.symbol] : null};
+      groups.set(key, g);
+    }
+    g.pnl += Number(m.pnl) || 0;
+    g.ms = Math.max(g.ms, m.ms);
+  }
+  // a position is flat after its last exit of that minute; next entry re-opens it
+  const rows = Array.from(groups.values());
+  return rows;
+}
+function tlFromStats(s) {
+  const yr = new Date().getFullYear();
+  return ((s.stats && s.stats.trades) || []).filter(t => !isCryptoSym(t.symbol)).map(t => {
+    const mm = /^(\w{3}) (\d{1,2}) (\d{1,2}):(\d{2})$/.exec(String(t.closed || ""));
+    let label = String(t.closed || "");
+    if (mm) {
+      let h = Number(mm[3]); const ap = h >= 12 ? "p" : "a"; h = h % 12 || 12;
+      label = String(TL_MONTHS[mm[1]] + 1).padStart(2, "0") + "/" + mm[2].padStart(2, "0") + " " + h + ":" + mm[4] + ap;
+    }
+    return {ms: 0, label, symbol: t.symbol, side: t.side === "short" ? "short" : "long", pnl: Number(t.pnl) || 0, setup: "", exit: "", minutes: t.minutes};
+  });
+}
+function tlBuild(s) {
+  let rows = tlFromMarkers(s);
+  if (rows.length) {
+    rows.forEach(r => { r.label = tlFmtTime(r.ms); r.minutes = r.opened != null ? (r.ms - r.opened) / 60000 : null; });
+    rows.sort((a, b) => b.ms - a.ms);
+    return rows;
+  }
+  return tlFromStats(s);
+}
+function renderTradeLog(s) {
+  tradeLogState = s || {};
+  tradeLogRows = tlBuild(tradeLogState);
+  const box = $("tradeLog");
+  const wins = tradeLogRows.filter(r => r.pnl > 0).length, losses = tradeLogRows.length - wins;
+  const net = tradeLogRows.reduce((a, r) => a + r.pnl, 0);
+  let streak = 0;
+  for (const r of tradeLogRows) { if (r.pnl > 0) streak++; else break; }
+  $("tradeLogSum").innerHTML = tradeLogRows.length
+    ? '<span class="w">' + wins + 'W</span><span class="sep">/</span><span class="l">' + losses + 'L</span><span class="sep">·</span><span class="' + (net >= 0 ? "w" : "l") + '">' + usd(net, true) + '</span>'
+      + (streak >= 2 ? '<span class="sep">·</span><span class="w">' + streak + ' green in a row</span>' : "")
+    : "no closed trades yet";
+  const shown = tradeLogRows.filter(r => tradeLogFilter === "wins" ? r.pnl > 0 : tradeLogFilter === "losses" ? r.pnl <= 0 : true);
+  const keep = box.scrollTop;
+  if (!shown.length) { box.innerHTML = '<div class="tl-empty">' + (tradeLogRows.length ? "No trades match this filter" : "No closed trades yet") + '</div>'; }
+  else box.innerHTML = shown.map(r => {
+    const win = r.pnl > 0;
+    const tag = (r.setup ? " · " + esc(r.setup) : "") + (r.exit ? '<span class="exitx"> · ' + esc(r.exit) + "</span>" : "");
+    return '<div class="tl-row ' + (win ? "win" : "loss") + '">'
+      + '<span class="tl-time">' + esc(r.label) + '</span>'
+      + '<span class="tl-desc"><span class="sym">' + esc(r.symbol) + '</span>'
+      + (tag ? '<span class="tagx">' + tag.replace(/^ · /, "") + '</span>' : "") + '</span>'
+      + '<span class="tl-pnl ' + (win ? "up" : "down") + '">' + usd(r.pnl, true) + '</span></div>';
+  }).join("");
+  box.scrollTop = keep;
+  const days = new Set(tradeLogRows.map(r => r.label.slice(0, 5))).size;
+  const narrow = window.innerWidth <= 520;
+  $("tradeLogFoot").textContent = !tradeLogRows.length ? "" : narrow ? tradeLogRows.length + " trades · " + days + " sessions · newest first" : shown.length + " of " + tradeLogRows.length + " closed stock trades · " + days + " session" + (days === 1 ? "" : "s") + " · newest first";
+  tlUpdateBar();
+}
+document.querySelectorAll("#tradeLogFilters button").forEach(b => b.onclick = () => {
+  tradeLogFilter = b.dataset.f;
+  document.querySelectorAll("#tradeLogFilters button").forEach(x => x.classList.toggle("on", x === b));
+  $("tradeLog").scrollTop = 0;
+  renderTradeLog(tradeLogState);
+});
+
+function tlUpdateBar() {
+  const sc = $("tradeLog"), bar = $("tradeLogBar"), thumb = bar && bar.querySelector("i");
+  if (!bar) return;
+  if (sc.scrollHeight <= sc.clientHeight + 1) { bar.style.display = "none"; return; }
+  bar.style.display = "";
+  const track = bar.clientHeight;
+  const th = Math.max(24, track * sc.clientHeight / sc.scrollHeight);
+  const top = (track - th) * sc.scrollTop / (sc.scrollHeight - sc.clientHeight);
+  thumb.style.height = th + "px"; thumb.style.transform = "translateY(" + top + "px)";
+}
+$("tradeLog").addEventListener("scroll", tlUpdateBar, {passive: true});
+window.addEventListener("resize", tlUpdateBar);
+
 refresh(); setInterval(refresh, 10000);
 </script>
 </body>

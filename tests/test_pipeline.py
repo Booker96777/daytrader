@@ -185,7 +185,7 @@ class DashboardPageTests(unittest.TestCase):
 
     def test_new_panels_are_present(self):
         for marker in ('id="pipe"', 'id="sigline"', 'id="tapeTrack"',
-                       'class="badge '):
+                       'id="tradeLogPanel"'):  # Trade Log replaced the old closed-trades WIN/LOSS badges
             self.assertIn(marker, self.html)
 
     def test_book_balances_lead_and_combined_hero_is_gone(self):
