@@ -218,7 +218,9 @@ def state():
         out["account"] = broker.account()
         positions = broker.positions()
         out["positions"] = positions
-        out["stats"] = stats.build(broker.filled_orders(days=30))
+        fills = broker.filled_orders(days=30)
+        # The dashboard is stocks-only: leave crypto fills out of the stats and trade list.
+        out["stats"] = stats.build([f for f in fills if not is_crypto_position(f)])
         out["equity_today"] = broker.portfolio_history("1D", "5Min")
         out["equity_month"] = broker.portfolio_history("1M", "1D")
     except Exception as e:

@@ -517,12 +517,14 @@ class DashboardPageTests(unittest.TestCase):
         with open(page) as handle:
             self.html = handle.read()
 
-    def test_both_equity_charts_render_side_by_side_below_the_balance_cards(self):
-        for needle in ("STOCKS EQUITY", "CRYPTO EQUITY", 'id="chartStocks"', 'id="chartCrypto"',
-                       "renderEquityCharts", "grid-template-columns: 1fr 1fr"):
+    def test_stocks_equity_chart_renders_below_the_balance_card(self):
+        for needle in ("STOCKS EQUITY", 'id="chartStocks"', "renderEquityCharts"):
             self.assertIn(needle, self.html)
-        self.assertLess(self.html.index('id="bookCrypto"'), self.html.index('id="chartStocks"'))
-        self.assertLess(self.html.index('id="chartCrypto"'), self.html.index('id="bookRecon"'))
+        # Booker, Dec 18: crypto removed from the dashboard.
+        for needle in ("CRYPTO EQUITY", 'id="chartCrypto"', 'id="bookCrypto"'):
+            self.assertNotIn(needle, self.html)
+        self.assertLess(self.html.index('id="bookStocks"'), self.html.index('id="chartStocks"'))
+        self.assertLess(self.html.index('id="chartStocks"'), self.html.index('id="bookRecon"'))
 
     def test_timeframes_et_tooltips_and_no_external_chart_library(self):
         for needle in ('data-range="1H"', 'data-range="1D"', 'data-range="7D"', 'data-range="ALL"',

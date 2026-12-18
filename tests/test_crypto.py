@@ -1322,8 +1322,9 @@ class DashboardTests(unittest.TestCase):
         page_path = os.path.join(os.path.dirname(__file__), "..", "static", "index.html")
         with open(page_path) as page_file:
             page = page_file.read()
-        self.assertIn("unlimited", page)
-        self.assertIn("no daily open cap", page)
+        # Booker, Dec 18: the crypto panels are gone from the dashboard page.
+        for needle in ("CRYPTO 24/7", "CRYPTO POSITIONS", "CRYPTO FEED", "CLOSE CRYPTO", "RESUME CRYPTO"):
+            self.assertNotIn(needle, page)
 
     def test_kill_switch_and_crypto_controls(self):
         dashboard.PASSWORD = ""
