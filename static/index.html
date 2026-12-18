@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0b0f14">
+<meta name="theme-color" content="#060c1a">
 <title>Daytrader Console</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
@@ -166,6 +166,89 @@
     .pbox { transition: none; }
     .pbox.fresh, .sigline .cur, .eqpulse { animation: none; }
   }
+
+  /* ==== PM-22 preview: dark navy + soft neon green/red (local preview only) ==== */
+  :root {
+    --bg: #060c1a; --panel: #0b152b; --inner: #111f3d;
+    --line: rgba(96,148,255,.14); --edge: rgba(96,148,255,.14); --edge-hi: rgba(96,148,255,.32);
+    --text: #ffe156; --dim: #7f95bd;
+    --green: #34f5a4; --red: #ff4d6d; --amber: #ffc25c; --blue: #6fb3ff;
+    --g-glow: rgba(52,245,164,.55); --r-glow: rgba(255,77,109,.55);
+  }
+  body {
+    background:
+      radial-gradient(1100px 520px at 18% -8%, rgba(52,245,164,.06), transparent 60%),
+      radial-gradient(1000px 520px at 88% -10%, rgba(88,130,255,.10), transparent 60%),
+      var(--bg);
+    background-attachment: fixed;
+  }
+  header { background: rgba(6,12,26,.86); backdrop-filter: blur(8px); border-bottom: 1px solid var(--edge); box-shadow: 0 1px 0 rgba(96,148,255,.05), 0 8px 24px -16px rgba(0,0,0,.8); }
+  h1 { color: var(--text); text-shadow: 0 0 12px rgba(111,179,255,.35); }
+  .panel, .bookcard {
+    background-color: var(--panel);
+    border: 1px solid var(--edge);
+    box-shadow: 0 10px 30px -18px rgba(0,0,0,.9), inset 0 1px 0 rgba(160,190,255,.05);
+  }
+  .bookcard.stocks, .bookcard.crypto { background-image: none; }
+  /* accent lines: neon by the book's day P&L (fallback identity tint if flat) */
+  .bookcard.stocks, .bookcard.crypto { position: relative; border-top: 1px solid rgba(111,179,255,.35); }
+  .bookcard::before {
+    content: ""; position: absolute; left: 14px; right: 14px; top: -1px; height: 2px; border-radius: 2px;
+    background: linear-gradient(90deg, transparent, var(--blue), transparent); opacity: .8;
+  }
+  .bookcard.tone-up { border-top-color: rgba(52,245,164,.25); }
+  .bookcard.tone-up::before { background: linear-gradient(90deg, transparent, #34f5a4 20%, #7dffc8 50%, #34f5a4 80%, transparent); box-shadow: 0 0 6px rgba(52,245,164,.75), 0 0 16px rgba(52,245,164,.35); }
+  .bookcard.tone-down { border-top-color: rgba(255,77,109,.25); }
+  .bookcard.tone-down::before { background: linear-gradient(90deg, transparent, #ff4d6d 20%, #ff8aa0 50%, #ff4d6d 80%, transparent); box-shadow: 0 0 6px rgba(255,77,109,.75), 0 0 16px rgba(255,77,109,.35); }
+  .bookcard.tone-up { box-shadow: 0 10px 30px -18px rgba(0,0,0,.9), inset 0 22px 40px -34px rgba(52,245,164,.55); }
+  .bookcard.tone-down { box-shadow: 0 10px 30px -18px rgba(0,0,0,.9), inset 0 22px 40px -34px rgba(255,77,109,.55); }
+
+  .k, .panel h2, .bookcard h2, .learn h3 { color: var(--dim); }
+  .hero .big, .bookcard .big, .v, .chartcard .eqnow { color: var(--text); }
+  .bookcard .big { text-shadow: 0 0 14px rgba(255,225,86,.22); }
+  h1 { text-shadow: 0 0 10px rgba(255,225,86,.35); }
+  .up { color: var(--green) !important; text-shadow: 0 0 5px rgba(52,245,164,.45), 0 0 14px rgba(52,245,164,.2); }
+  .down { color: var(--red) !important; text-shadow: 0 0 5px rgba(255,77,109,.45), 0 0 14px rgba(255,77,109,.2); }
+  .c-green { color: var(--green); } .c-red { color: var(--red); }
+  .vaultrow .vault, .sweeps .sw .amt { color: var(--green); text-shadow: 0 0 6px rgba(52,245,164,.4); }
+
+  .pill.c-green { box-shadow: 0 0 8px -1px rgba(52,245,164,.45), inset 0 0 6px rgba(52,245,164,.12); text-shadow: 0 0 6px rgba(52,245,164,.6); }
+  .pill.c-red { box-shadow: 0 0 8px -1px rgba(255,77,109,.45), inset 0 0 6px rgba(255,77,109,.12); text-shadow: 0 0 6px rgba(255,77,109,.6); }
+  .pill.c-blue { box-shadow: 0 0 8px -2px rgba(111,179,255,.5); }
+  .pill.c-dim { border-color: rgba(127,149,189,.45); }
+  #kill { box-shadow: 0 0 10px -4px var(--red); }
+
+  td { border-top: 1px solid rgba(96,148,255,.10); }
+  .ev, .sweeps .sw { border-top-color: rgba(96,148,255,.10); }
+  .tape { background: rgba(11,21,43,.6); border-bottom: 1px solid var(--edge); }
+  .tape-item b { color: var(--text); }
+  .tape-item.crypto b { color: #ffc25c; } .tape-item.stock b { color: #6fb3ff; }
+
+  .pbox, .sigline { background: rgba(17,31,61,.55); border-color: var(--edge); }
+  .pbox.on { background: color-mix(in srgb, var(--pc) 9%, rgba(17,31,61,.6)); box-shadow: 0 0 14px -5px var(--pc), inset 0 0 10px -6px var(--pc); }
+  .learn .lcard { background: rgba(17,31,61,.5); border: 1px solid var(--edge); }
+  .learn .st.disabled { color: var(--red); text-shadow: 0 0 5px rgba(255,77,109,.4); box-shadow: 0 0 8px -3px var(--red); }
+  .learn .st.weak { color: #9fb0cf; }
+  .badge.win { background: var(--green); box-shadow: 0 0 8px rgba(52,245,164,.5); }
+  .badge.loss { background: var(--red); box-shadow: 0 0 8px rgba(255,77,109,.5); }
+  .tag.trade, .tag.fallback, .tag.crypto_trade, .tag.crypto_fallback { text-shadow: 0 0 6px rgba(52,245,164,.45); }
+  .tag.blocked, .tag.halted, .tag.error, .tag.crypto_blocked, .tag.crypto_halt, .tag.crypto_error { text-shadow: 0 0 6px rgba(255,77,109,.45); }
+
+  .tabs button { border-color: var(--edge); }
+  .tabs button.on { color: var(--text); border-color: rgba(111,179,255,.55); box-shadow: 0 0 8px -2px rgba(111,179,255,.6), inset 0 0 6px rgba(111,179,255,.12); }
+  #tip, .chartcard .eqtip { background: #0b152b; border-color: var(--edge-hi); box-shadow: 0 0 14px -4px rgba(96,148,255,.35); }
+
+  .chartcard .eqlegend i.win { background: var(--green); box-shadow: 0 0 6px rgba(52,245,164,.8); }
+  .chartcard .eqlegend i.loss { background: var(--red); box-shadow: 0 0 6px rgba(255,77,109,.8); }
+  .chartcard .eqchart {
+    border-radius: 8px;
+    background:
+      linear-gradient(rgba(96,148,255,.055) 1px, transparent 1px) 0 0 / 100% 40px,
+      linear-gradient(90deg, rgba(96,148,255,.055) 1px, transparent 1px) 0 0 / 60px 100%,
+      radial-gradient(120% 90% at 50% 100%, rgba(17,31,61,.9), rgba(8,15,32,.4));
+    border: 1px solid rgba(96,148,255,.08);
+  }
+  svg.eqsvg path.eqcore { filter: drop-shadow(0 0 1.5px rgba(255,225,86,.25)); }
 </style>
 </head>
 <body>
@@ -202,7 +285,6 @@
         <div class="eqchart"><svg class="eqsvg" viewBox="0 0 600 200"></svg><div class="eqtip"></div></div>
         <div class="axis"><span class="eqax0"></span><span class="eqax1"></span></div>
         <div class="limits eqstatus">Waiting for the first equity snapshot…</div>
-        <div class="eqlegend"><span><i class="entry"></i>entry</span><span><i class="win"></i>profit exit</span><span><i class="loss"></i>loss exit</span></div>
       </div>
       <div class="bookcard crypto chartcard" id="chartCrypto" data-book="crypto">
         <h2><span>CRYPTO EQUITY</span><span class="tabs rangebar"><button data-range="1H">1H</button><button data-range="1D" class="on">1D</button><button data-range="7D">7D</button><button data-range="ALL">ALL</button></span></h2>
@@ -210,7 +292,6 @@
         <div class="eqchart"><svg class="eqsvg" viewBox="0 0 600 200"></svg><div class="eqtip"></div></div>
         <div class="axis"><span class="eqax0"></span><span class="eqax1"></span></div>
         <div class="limits eqstatus">Waiting for the first equity snapshot…</div>
-        <div class="eqlegend"><span><i class="entry"></i>entry</span><span><i class="win"></i>profit exit</span><span><i class="loss"></i>loss exit</span></div>
       </div>
     </div>
     <div class="recon" id="bookRecon"></div>
@@ -476,6 +557,7 @@ function renderBooks(books) {
     return;
   }
   renderBook("stocks", books.stocks); renderBook("crypto", books.crypto);
+  for (const nm of ["stocks", "crypto"]) { const bb = books[nm] || {}; const d = Number(bb.day_pnl); for (const el of [$(nm === "stocks" ? "bookStocks" : "bookCrypto")]) { if (!el) continue; el.classList.remove("tone-up", "tone-down"); if (d > 0) el.classList.add("tone-up"); else if (d < 0) el.classList.add("tone-down"); } }
   const r = books.reconciliation || {};
   if (r.alpaca_equity == null) { recon.textContent = ""; return; }
   const drift = Number(r.unexplained_drift != null ? r.unexplained_drift : r.drift || 0);
@@ -492,7 +574,7 @@ function renderBooks(books) {
 // ---- live equity charts (inline SVG, no external scripts) ----
 const EQ_SPAN = {"1H": 3600e3, "1D": 86400e3, "7D": 7 * 86400e3, "ALL": Infinity};
 const EQ_LABEL = {"1H": "past hour", "1D": "past day", "7D": "past 7 days", "ALL": "all time"};
-const EQ_COLOR = {up: "#3ddc97", down: "#ff5c6c", entry: "#5aa9ff", flat: "#7a8a9a"};
+const EQ_COLOR = {up: "#34f5a4", down: "#ff4d6d", entry: "#6fb3ff", flat: "#7f95bd"};
 const EQ_PAD = {l: 8, r: 12, t: 16, b: 16};
 const EQ_H = 200;
 const eqCard = {stocks: "chartStocks", crypto: "chartCrypto"};
@@ -514,6 +596,21 @@ function eqModel(range, chart, nowMs) {
     day: Number(p.day_pnl), tot: Number(p.total_pnl), vault: p.vault == null ? NaN : Number(p.vault)
   })).filter(p => isFinite(p.t) && isFinite(p.eq)).sort((a, b) => a.t - b.t);
   if (!pts.length) return null;
+  // Display-only: drop an isolated one-point spike/dip (>5%) that snaps straight back on the next snapshot.
+  {
+    const keep = [];
+    for (let i = 0; i < pts.length; i++) {
+      const a = keep.length ? keep[keep.length - 1] : null, b = pts[i], c = pts[i + 1];
+      if (a && c && a.eq && b.eq) {
+        const jump = Math.abs(b.eq - a.eq) / Math.abs(a.eq);
+        const back = Math.abs(c.eq - a.eq) / Math.abs(a.eq);
+        const sameSide = (b.eq - a.eq) * (c.eq - a.eq) >= 0;
+        if (jump > 0.05 && back < Math.min(0.02, jump / 3)) continue;   // isolated blip: gone again on the next point
+      }
+      keep.push(b);
+    }
+    pts.length = 0; Array.prototype.push.apply(pts, keep);
+  }
   const marks = ((chart && chart.markers) || []).map(m => Object.assign({}, m, {t: Date.parse(m.ts), eq: Number(m.equity)}))
     .filter(m => isFinite(m.t) && isFinite(m.eq)).sort((a, b) => a.t - b.t);
   const lastT = pts[pts.length - 1].t;
@@ -553,6 +650,42 @@ function eqAgo(ms) {
   if (s < 172800) return Math.round(s / 3600) + "h ago";
   return Math.round(s / 86400) + "d ago";
 }
+// Build clean OHLC candles from the (already spike-filtered) equity line.
+// Fixed-time buckets sized so the chart shows about 22-34 candles (fewer on narrow screens);
+// empty buckets (overnight / closed gaps) are skipped and the rest are spaced evenly.
+const EQ_BUCKETS = [60e3, 2*60e3, 3*60e3, 5*60e3, 10*60e3, 15*60e3, 20*60e3, 30*60e3, 45*60e3, 3600e3, 90*60e3, 2*3600e3, 3*3600e3, 4*3600e3, 6*3600e3, 8*3600e3, 12*3600e3, 86400e3, 2*86400e3, 3*86400e3, 7*86400e3];
+function eqBucketLabel(ms) {
+  const m = ms / 60e3;
+  if (m < 60) return m + "m";
+  if (m < 1440) return (m / 60) + "h";
+  return (m / 1440) + "d";
+}
+// Trade-marker dots (formerly .eqmark) and the end-of-line pulse dot (formerly .eqpulse) are intentionally not drawn: Booker asked for clean charts with no blips.
+function eqCandles(line, maxN) {
+  if (!line.length) return [];
+  const build = size => {
+    const map = new Map();
+    for (const p of line) {
+      const k = Math.floor(p.t / size);
+      let c = map.get(k);
+      if (!c) { c = {k, start: k * size, end: (k + 1) * size, open: p.eq, high: p.eq, low: p.eq, close: p.eq, t0: p.t, t1: p.t, n: 0}; map.set(k, c); }
+      c.high = Math.max(c.high, p.eq); c.low = Math.min(c.low, p.eq); c.close = p.eq; c.t1 = p.t; c.n++;
+    }
+    return Array.from(map.values()).sort((a, b) => a.k - b.k);
+  };
+  const minN = Math.min(22, maxN - 6);
+  let best = null;
+  for (const size of EQ_BUCKETS) {
+    const cs = build(size);
+    const n = cs.length;
+    if (n > maxN) continue;                       // too many: try a bigger bucket
+    if (!best || n > best.cs.length) best = {size, cs};   // smallest bucket that fits = most detail
+    if (n >= minN) break;
+  }
+  if (!best) { const size = EQ_BUCKETS[EQ_BUCKETS.length - 1]; best = {size, cs: build(size)}; }
+  best.cs.forEach(c => { c.size = best.size; });
+  return best.cs;
+}
 function drawEquity(name) {
   const st = eqState[name], root = $(eqCard[name]);
   if (!root) return;
@@ -564,7 +697,7 @@ function drawEquity(name) {
   const W = Math.max(240, Math.round(svg.getBoundingClientRect().width || 600)), H = EQ_H;
   svg.setAttribute("viewBox", "0 0 " + W + " " + H);
   if (!model) {
-    svg.innerHTML = '<text x="' + W / 2 + '" y="' + (H / 2) + '" fill="#7a8a9a" text-anchor="middle" font-size="12">' +
+    svg.innerHTML = '<text x="' + W / 2 + '" y="' + (H / 2) + '" fill="#7f95bd" text-anchor="middle" font-size="12">' +
       (st.chart === null ? "Virtual books are off or Alpaca has not answered yet" : "Waiting for the first equity snapshot…") + "</text>";
     root.querySelector(".eqnow").textContent = "—"; root.querySelector(".eqdelta").textContent = "—";
     root.querySelector(".eqax0").textContent = root.querySelector(".eqax1").textContent = "";
@@ -573,43 +706,44 @@ function drawEquity(name) {
   }
   const pl = EQ_PAD.l, pr = EQ_PAD.r, pt = EQ_PAD.t, pb = EQ_PAD.b, iw = W - pl - pr, ih = H - pt - pb;
   const spanT = model.endT - model.startT, single = spanT < 1000;
-  const ys = model.line.map(p => p.eq).concat(model.marks.map(m => m.eq), [model.base]);
+  const maxN = iw < 420 ? 76 : 92;
+  const candles = eqCandles(model.line, maxN);
+  const ys = [];
+  candles.forEach(c => { ys.push(c.high, c.low); });
+  ys.push(model.base);
   let lo = Math.min.apply(null, ys), hi = Math.max.apply(null, ys);
   const minSpan = Math.max(Math.abs(model.base) * 0.0004, 1);
   if (hi - lo < minSpan) { const mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
-  const padY = (hi - lo) * 0.08; lo -= padY; hi += padY;
-  const X = t => single ? pl + iw : pl + (t - model.startT) / spanT * iw;
+  const padY = (hi - lo) * 0.07; lo -= padY; hi += padY;
   const Y = v => pt + (hi - v) / (hi - lo) * ih;
   const by = Y(model.base), up = model.last.eq >= model.base;
-  const col = up ? EQ_COLOR.up : EQ_COLOR.down;
-  const coords = model.line.map(p => [X(p.t), Y(p.eq), p]);
-  if (single) coords.unshift([pl, coords[0][1], coords[0][2]]);   // flat line across when there is one point
   const f = n => n.toFixed(1);
-  const line = coords.map((c, i) => (i ? "L" : "M") + f(c[0]) + "," + f(c[1])).join(" ");
-  const area = line + " L" + f(coords[coords.length - 1][0]) + "," + f(by) + " L" + f(coords[0][0]) + "," + f(by) + " Z";
   const id = "eq-" + name;
-  const floor = H - pb, topY = coords.reduce((a, c) => a + c[1], 0) / coords.length;   // average height, so one spike cannot wash the fill out
-  const fill = line + " L" + f(coords[coords.length - 1][0]) + "," + f(floor) + " L" + f(coords[0][0]) + "," + f(floor) + " Z";
-  let out = '<defs>' +
-    '<linearGradient id="' + id + '-g" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="' + f(topY) + '" y2="' + f(floor) + '"><stop offset="0" stop-color="' + col + '" stop-opacity=".34"/><stop offset="1" stop-color="' + col + '" stop-opacity="0"/></linearGradient>' +
-    '<filter id="' + id + '-glow" x="-5%" y="-40%" width="110%" height="180%"><feGaussianBlur stdDeviation="2.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>';
-  out += '<path class="eqfill" d="' + fill + '" fill="url(#' + id + '-g)"/>';
-  out += '<line class="eqbase" x1="' + pl + '" x2="' + (W - pr) + '" y1="' + f(by) + '" y2="' + f(by) + '" stroke="#4a5a6a" stroke-opacity=".7" stroke-dasharray="4 4"/>';
-  out += '<path class="eqline ' + (up ? "up" : "down") + '" d="' + line + '" fill="none" stroke="' + col + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" filter="url(#' + id + '-glow)"/>';
-  const mgeo = model.marks.map(m => ({x: Math.min(Math.max(X(m.t), pl), W - pr), y: Y(m.eq), m: m}));
-  mgeo.forEach(g => {
-    const c = eqMarkColor(g.m);
-    out += g.m.kind === "entry"
-      ? '<circle class="eqmark entry" cx="' + f(g.x) + '" cy="' + f(g.y) + '" r="4" fill="#121821" stroke="' + c + '" stroke-width="2" style="filter:drop-shadow(0 0 3px ' + c + ')"/>'
-      : '<circle class="eqmark exit" cx="' + f(g.x) + '" cy="' + f(g.y) + '" r="4.5" fill="' + c + '" stroke="#121821" stroke-width="1.5" style="filter:drop-shadow(0 0 3px ' + c + ')"/>';
+  const nC = Math.max(candles.length, 1), slot = iw / nC;
+  const bodyW = Math.max(2, Math.min(slot * 0.71, 22));
+  let out = '<defs><filter id="' + id + '-cglow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="0.75"/></filter></defs>';
+  out += '<line class="eqbase" x1="' + pl + '" x2="' + (W - pr) + '" y1="' + f(by) + '" y2="' + f(by) + '" stroke="#6f8fd0" stroke-opacity=".45" stroke-dasharray="3 5" style="filter:drop-shadow(0 0 2px rgba(111,143,208,.6))"/>';
+  const cgeo = candles.map((c, i) => {
+    const cx = pl + slot * (i + 0.5);
+    const col = c.close >= c.open ? EQ_COLOR.up : EQ_COLOR.down;
+    const yO = Y(c.open), yC = Y(c.close);
+    let top = Math.min(yO, yC), hgt = Math.abs(yC - yO);
+    if (hgt < 2) { top = (yO + yC) / 2 - 1; hgt = 2; }
+    const yH = Y(c.high), yL = Y(c.low);
+    let g = '<g class="eqcandle ' + (c.close >= c.open ? "up" : "down") + '">';
+    g += '<line class="eqwickglow" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="2" stroke-opacity=".3" filter="url(#' + id + '-cglow)"/>';
+    g += '<rect class="eqbodyglow" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '" fill-opacity=".4" filter="url(#' + id + '-cglow)"/>';
+    g += '<line class="eqwick" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="1.15" shape-rendering="crispEdges"/>';
+    g += '<rect class="eqbody" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '"/></g>';
+    out += g;
+    return {x: cx, c, y: yC};
   });
-  const lx = coords[coords.length - 1][0], ly = coords[coords.length - 1][1];
-  out += '<circle class="eqpulse" cx="' + f(lx) + '" cy="' + f(ly) + '" r="4" fill="' + col + '"/><circle class="eqlive" cx="' + f(lx) + '" cy="' + f(ly) + '" r="3.5" fill="' + col + '" stroke="#121821" stroke-width="1.5"/>';
-  out += '<text x="' + pl + '" y="' + (pt - 4) + '" fill="#7a8a9a" font-size="10" font-family="monospace">' + esc(usd(hi - padY)) + "</text>";
-  out += '<text x="' + pl + '" y="' + (H - 3) + '" fill="#7a8a9a" font-size="10" font-family="monospace">' + esc(usd(lo + padY)) + "</text>";
-  out += '<g class="eqcross" style="display:none"><line y1="0" y2="' + H + '" stroke="#7a8a9a" stroke-width="1"/><circle r="3.5" fill="#d8e1ea" stroke="#121821" stroke-width="1.5"/></g>';
+  out += '<text x="' + pl + '" y="' + (pt - 4) + '" fill="#7f95bd" font-size="10" font-family="monospace">' + esc(usd(hi - padY)) + "</text>";
+  out += '<text x="' + pl + '" y="' + (H - 3) + '" fill="#7f95bd" font-size="10" font-family="monospace">' + esc(usd(lo + padY)) + "</text>";
+  out += '<g class="eqcross" style="display:none"><rect y="0" height="' + H + '" width="' + f(slot) + '" fill="#ffe156" fill-opacity=".06"/><line y1="0" y2="' + H + '" stroke="#ffe156" stroke-opacity=".35" stroke-width="1" stroke-dasharray="2 3"/></g>';
   svg.innerHTML = out;
-  st.geo = {W, H, model, pts: coords.map(c => ({x: c[0], y: c[1], p: c[2]})), marks: mgeo};
+  root.classList.remove("tone-up", "tone-down"); root.classList.add(up ? "tone-up" : "tone-down");
+  st.geo = {W, H, model, candles: cgeo, slot, marks: []};
   const dayFmt = st.range === "1H" || st.range === "1D" ? etClock : etDayTime;
   root.querySelector(".eqnow").textContent = usd(model.last.eq);
   const dEl = root.querySelector(".eqdelta");
@@ -618,8 +752,7 @@ function drawEquity(name) {
   root.querySelector(".eqax0").textContent = single ? "" : dayFmt(model.startT) + " ET";
   root.querySelector(".eqax1").textContent = dayFmt(model.endT) + " ET";
   const age = now - model.last.t;
-  let text = model.total + " snapshot" + (model.total === 1 ? "" : "s") + " · " + model.marks.length + " trade marker" + (model.marks.length === 1 ? "" : "s") +
-    " in range · updated " + eqAgo(age);
+  let text = model.total + " snapshot" + (model.total === 1 ? "" : "s") + (candles.length ? " · " + candles.length + " × " + eqBucketLabel(candles[0].size) + " candles" : "") + " · updated " + eqAgo(age);
   if (age > 180e3) text += " (waiting for the next update)";
   if (model.early) text += " · Early data: the curve fills in as the book moves.";
   status.textContent = text;
@@ -627,41 +760,34 @@ function drawEquity(name) {
 }
 function eqTipHtml(g, hit) {
   const base = g.model.base;
-  if (hit.m) {
-    const m = hit.m, pnl = m.pnl === null || m.pnl === undefined ? null : Number(m.pnl);
-    const entry = m.kind === "entry";
-    const head = '<b style="color:' + eqMarkColor(m) + '">' + (entry ? "ENTRY" : "EXIT") + "</b> " + esc(String(m.side || "").toUpperCase().replace("_", " ")) + " " + qtyText(m.qty) + " " + esc(m.symbol) + " @ " + priceText(m.price);
-    let t = head + "<br>" + esc(etFull(m.t)) + "<br>Equity " + usd(m.eq) + ' (<span class="' + cls(m.eq - base) + '">' + usd(m.eq - base, true) + "</span> vs range start)";
-    if (m.setup) t += "<br>Setup: " + esc(m.setup);
-    if (m.reason) t += "<br>Reason: " + esc(String(m.reason).slice(0, 120));
-    t += "<br>Realized P&amp;L: " + (pnl === null || !isFinite(pnl) ? "—" : '<span class="' + cls(pnl) + '">' + usd(pnl, true) + "</span>");
-    return t;
-  }
-  const p = hit.p.p;
-  let t = esc(etFull(p.t)) + "<br>Equity " + usd(p.eq) + ' (<span class="' + cls(p.eq - base) + '">' + usd(p.eq - base, true) + "</span> vs range start)";
-  if (isFinite(p.day) && !p.synthetic) t += "<br>Day P&amp;L " + usd(p.day, true) + " · Total " + usd(p.tot, true);
-  if (isFinite(p.vault) && !p.synthetic) t += "<br>Vault " + usd(p.vault) + " · Trading + vault " + usd(p.eq + p.vault);
+  const c = hit.c;
+  const upC = c.close >= c.open;
+  const cc = upC ? EQ_COLOR.up : EQ_COLOR.down;
+  const chg = c.close - c.open;
+  const longRange = c.size >= 86400e3 || (g.model.range !== "1H" && g.model.range !== "1D");
+  const fmt = longRange ? etDayTime : etClock;
+  const dayTag = longRange ? "" : etFmt(c.start, {month: "short", day: "numeric"}) + " · ";
+  let t = '<span style="color:#ffe156">' + esc(dayTag + fmt(c.start) + " – " + fmt(c.end) + " ET") + '</span> <span style="color:#7f95bd">(' + eqBucketLabel(c.size) + ' candle)</span>';
+  t += '<br><span style="color:#7f95bd">O</span> <span style="color:#ffe156">' + usd(c.open) + '</span>  <span style="color:#7f95bd">H</span> <span style="color:' + EQ_COLOR.up + '">' + usd(c.high) + '</span>';
+  t += '<br><span style="color:#7f95bd">L</span> <span style="color:' + EQ_COLOR.down + '">' + usd(c.low) + '</span>  <span style="color:#7f95bd">C</span> <span style="color:#ffe156">' + usd(c.close) + '</span>';
+  t += '<br><span style="color:' + cc + '">' + (upC ? "▲ " : "▼ ") + usd(chg, true) + '</span> <span style="color:#7f95bd">· close</span> <span class="' + cls(c.close - base) + '">' + usd(c.close - base, true) + '</span> <span style="color:#7f95bd">vs range start</span>';
   return t;
 }
 function eqHover(name, clientX, clientY) {
   const st = eqState[name], g = st.geo, root = $(eqCard[name]);
-  if (!g || !root) return;
+  if (!g || !root || !g.candles || !g.candles.length) return;
   const svg = root.querySelector(".eqsvg"), tip = root.querySelector(".eqtip"), r = svg.getBoundingClientRect();
   if (!r.width) return;
-  const sx = g.W / r.width, mx = (clientX - r.left) * sx, my = (clientY - r.top) * (g.H / (r.height || g.H));
-  let hit = null, best = 14 * 14;
-  g.marks.forEach(k => { const d = (k.x - mx) * (k.x - mx) + (k.y - my) * (k.y - my); if (d <= best) { best = d; hit = {m: k.m, x: k.x, y: k.y}; } });
-  if (!hit) {
-    let bi = 0, bd = Infinity;
-    g.pts.forEach((k, i) => { const d = Math.abs(k.x - mx); if (d < bd) { bd = d; bi = i; } });
-    const k = g.pts[bi];
-    hit = {p: k, x: k.x, y: k.y};
-  }
+  const sx = g.W / r.width, mx = (clientX - r.left) * sx;
+  let bi = 0, bd = Infinity;
+  g.candles.forEach((k, i) => { const d = Math.abs(k.x - mx); if (d < bd) { bd = d; bi = i; } });
+  const k = g.candles[bi];
+  const hit = {c: k.c, x: k.x};
   const cross = svg.querySelector(".eqcross");
   if (cross) {
     cross.style.display = "";
-    cross.querySelector("line").setAttribute("x1", hit.x); cross.querySelector("line").setAttribute("x2", hit.x);
-    cross.querySelector("circle").setAttribute("cx", hit.x); cross.querySelector("circle").setAttribute("cy", hit.y);
+    cross.querySelector("rect").setAttribute("x", (k.x - g.slot / 2).toFixed(1));
+    cross.querySelector("line").setAttribute("x1", k.x.toFixed(1)); cross.querySelector("line").setAttribute("x2", k.x.toFixed(1));
   }
   tip.innerHTML = eqTipHtml(g, hit);
   tip.style.display = "block";
@@ -702,18 +828,18 @@ function drawCurve() {
   const pts = (last && (range === "today" ? last.equity_today : last.equity_month)) || [];
   const svg = $("curve"), W = 600, H = 180;
   if (pts.length < 2) {
-    svg.innerHTML = `<text x="300" y="95" fill="#7a8a9a" text-anchor="middle" font-size="12">${range === "today" ? "Fills in once the market opens" : "Not enough history yet"}</text>`;
+    svg.innerHTML = `<text x="300" y="95" fill="#7f95bd" text-anchor="middle" font-size="12">${range === "today" ? "Fills in once the market opens" : "Not enough history yet"}</text>`;
     $("ax0").textContent = $("ax1").textContent = $("axr").textContent = ""; svg._pts = null; return;
   }
   const ys = pts.map(p => p.equity), base = ys[0];
   const lo = Math.min(...ys, base), hi = Math.max(...ys, base), span = hi - lo || 1;
   const X = i => i / (pts.length - 1) * W, Y = v => H - 8 - (v - lo) / span * (H - 16);
   const line = pts.map((p, i) => `${i ? "L" : "M"}${X(i).toFixed(1)},${Y(p.equity).toFixed(1)}`).join(" ");
-  const up = ys.at(-1) >= base, col = up ? "#3ddc97" : "#ff5c6c";
-  svg.innerHTML = `<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".25"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>
-    <line x1="0" x2="${W}" y1="${Y(base)}" y2="${Y(base)}" stroke="#1f2a36" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>
+  const up = ys.at(-1) >= base, col = up ? "#34f5a4" : "#ff4d6d";
+  svg.innerHTML = `<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".28"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient><filter id="cg" x="-5%" y="-40%" width="110%" height="180%"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
+    <line x1="0" x2="${W}" y1="${Y(base)}" y2="${Y(base)}" stroke="#6f8fd0" stroke-opacity=".45" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>
     <path d="${line} L${W},${H} L0,${H} Z" fill="url(#g)"/>
-    <path d="${line}" fill="none" stroke="${col}" stroke-width="2" vector-effect="non-scaling-stroke"/>
+    <path d="${line}" fill="none" stroke="${col}" stroke-width="2.2" vector-effect="non-scaling-stroke" filter="url(#cg)"/>
     <line id="cross" y1="0" y2="${H}" stroke="#7a8a9a" stroke-width="1" vector-effect="non-scaling-stroke" style="display:none"/>`;
   const fmt = t => new Date(t * 1000).toLocaleString([], range === "today" ? {hour: "numeric", minute: "2-digit"} : {month: "short", day: "numeric"});
   $("ax0").textContent = fmt(pts[0].t); $("ax1").textContent = fmt(pts.at(-1).t);
