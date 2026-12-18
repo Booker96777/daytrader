@@ -898,7 +898,88 @@ class VirtualBooks:
             self.initialize(account, positions, now)
         self._seed_legacy_basis(positions)
         self.sync_fills(broker)
+        self.maybe_allocate_all_to_stocks(positions, now)
         return self.views(positions, account, now)
+
+    # ---- one-time move of the crypto allocation into Stocks -------------
+    def _full_stocks_token(self):
+        return str(self.env.get("STOCKS_FULL_ALLOCATION_TOKEN") or "").strip()
+
+    def maybe_allocate_all_to_stocks(self, positions, now=None):
+        """Move the disabled crypto book's money into Stocks, once per token.
+
+        Runs when STOCKS_FULL_ALLOCATION_TOKEN is set to a value not yet applied
+        and crypto is off (CRYPTO_ENABLED=false). Waits while any crypto
+        position is still open. Stocks keeps its Profit Vault and its P&L: the
+        starting equity, day anchors, and stored chart points all move up by the
+        amount transferred, so the transfer never shows up as profit or loss.
+        The Stocks base becomes the whole account base (both old bases), so
+        realized profit is only swept to the vault above that new base.
+        """
+        token = self._full_stocks_token()
+        if not token or _flag(self.env.get("CRYPTO_ENABLED"), True):
+            return False
+        with self._lock:
+            if self.state is None or self.state.get("stocks_full_allocation_token") == token:
+                return False
+            books = self.state["books"]
+            stocks, crypto = books["stocks"], books["crypto"]
+            if any(book_for_position(p) == "crypto" and abs(_signed_qty(p)) > 0 for p in positions or []):
+                return False
+            now = now or datetime.now(timezone.utc)
+            transfer_cash = float(crypto.get("cash") or 0)
+            transfer_vault = float(crypto.get("vault") or 0)
+            transfer = transfer_cash + transfer_vault
+            old_base = float(stocks.get("base_capital") or stocks.get("starting_equity") or 0)
+            crypto_base = float(crypto.get("base_capital") or crypto.get("starting_equity") or 0)
+            new_base = old_base + crypto_base
+            before = {name: {k: books[name].get(k) for k in
+                             ("starting_equity", "base_capital", "cash", "vault", "realized_net")}
+                      for name in BOOKS}
+            stocks["cash"] = float(stocks.get("cash") or 0) + transfer_cash
+            stocks["vault"] = round(float(stocks.get("vault") or 0) + transfer_vault, 2)
+            stocks["starting_equity"] = float(stocks.get("starting_equity") or 0) + transfer
+            if stocks.get("day_start_equity") is not None:
+                stocks["day_start_equity"] = float(stocks["day_start_equity"]) + transfer
+            if stocks.get("day_start_trading_equity") is not None:
+                stocks["day_start_trading_equity"] = float(stocks["day_start_trading_equity"]) + transfer_cash
+            stocks["base_capital"] = new_base
+            # Sweep only realized profit above the new base: realized trading
+            # equity is base + realized_net - swept_total, so shift realized_net
+            # by the base increase to keep it equal to the actual trading money.
+            stocks["realized_net"] = float(stocks.get("realized_net") or 0) - (new_base - old_base)
+            for key in ("cash", "vault", "starting_equity", "base_capital", "realized_net",
+                        "swept_total", "day_start_equity", "day_start_trading_equity", "opening_deployed"):
+                if key in crypto or key in ("cash", "starting_equity", "base_capital"):
+                    crypto[key] = 0.0
+            # allocation_gap is left alone: the combined equity is unchanged, so
+            # drift against Alpaca stays the same.
+            self.state["stocks_full_allocation_token"] = token
+            self.state.setdefault("reallocations", []).append({
+                "ts": _iso(now), "token": token, "transferred": round(transfer, 2),
+                "stocks_base": new_base, "before": before})
+            try:
+                hist = self.history.books.get("stocks")
+                if hist:
+                    for point in hist.get("points") or []:
+                        for key in ("equity", "cash"):
+                            if point.get(key) is not None:
+                                point[key] = round(float(point[key]) + transfer_cash, 2)
+                        if point.get("total") is not None:
+                            point["total"] = round(float(point["total"]) + transfer, 2)
+                    for marker in hist.get("markers") or []:
+                        if marker.get("equity") is not None:
+                            marker["equity"] = round(float(marker["equity"]) + transfer_cash, 2)
+                    self.history.save()
+            except Exception:
+                pass
+            self.save()
+            try:
+                from agent import log
+                log("books_reallocated", token=token, transferred=round(transfer, 2), stocks_base=new_base)
+            except Exception:
+                pass
+            return True
 
     # ---- scoping for the engines -------------------------------------
     def scope_account(self, name, account, positions, now=None):
