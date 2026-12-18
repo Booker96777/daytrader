@@ -33,6 +33,7 @@ class FullAllocationTests(unittest.TestCase):
         self.assertAlmostEqual(s1["total_pnl"], s0["total_pnl"])
         self.assertAlmostEqual(s1["day_pnl"], s0["day_pnl"])
         self.assertEqual(s1["base_capital"], 100_000)
+        self.assertAlmostEqual(s1["realized_trading_equity"], s1["trading_equity"])
         self.assertAlmostEqual(c1["equity"], 0)
         self.assertAlmostEqual(after["combined"]["total"], before["combined"]["total"])
         self.assertAlmostEqual(after["reconciliation"]["unexplained_drift"],
@@ -45,7 +46,10 @@ class FullAllocationTests(unittest.TestCase):
         books.env = dict(ON)
         self.assertFalse(books.maybe_allocate_all_to_stocks([coin("BTC/USD", 0.1, 40000, 40000)], now=T1))
         self.assertTrue(books.maybe_allocate_all_to_stocks([], now=T1))
+        cash = books.views([], acct(99_000), now=T1)["stocks"]["cash"]
+        books.maybe_allocate_all_to_stocks([], now=T1)  # at most the one-time realized fix
         self.assertFalse(books.maybe_allocate_all_to_stocks([], now=T1))
+        self.assertAlmostEqual(books.views([], acct(99_000), now=T1)["stocks"]["cash"], cash)
 
     def test_profit_is_not_swept_until_trading_money_passes_the_new_base(self):
         books = prepared()
@@ -58,6 +62,22 @@ class FullAllocationTests(unittest.TestCase):
         v1 = books.views([], acct(99_100), now=T1)["stocks"]
         self.assertAlmostEqual(v1["vault_balance"], v0["vault_balance"])
         self.assertAlmostEqual(v1["trading_equity"], v0["trading_equity"] + 100)
+
+
+class RepairTests(unittest.TestCase):
+    def test_repairs_realized_trading_equity_from_the_recorded_books(self):
+        books = prepared()
+        books.env = dict(ON)
+        books.maybe_allocate_all_to_stocks([], now=T1)
+        stocks = books.state["books"]["stocks"]
+        good = stocks["realized_net"]
+        stocks["realized_net"] = good - 50_000  # what the first version stored
+        books.state.pop("stocks_full_allocation_realized_fixed", None)
+        self.assertTrue(books.maybe_allocate_all_to_stocks([], now=T1))
+        self.assertAlmostEqual(stocks["realized_net"], good)
+        v = books.views([], acct(99_000), now=T1)["stocks"]
+        self.assertAlmostEqual(v["realized_trading_equity"], v["trading_equity"])
+        self.assertFalse(books.maybe_allocate_all_to_stocks([], now=T1))
 
 
 if __name__ == "__main__":
