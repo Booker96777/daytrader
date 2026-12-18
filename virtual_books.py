@@ -905,6 +905,32 @@ class VirtualBooks:
     def _full_stocks_token(self):
         return str(self.env.get("STOCKS_FULL_ALLOCATION_TOKEN") or "").strip()
 
+    def _repair_realized_after_allocation(self):
+        """One-time fix for an allocation applied with realized_net shifted too far.
+
+        The first version lowered realized_net by the whole crypto base, which
+        left realized trading equity at the old $50k base. Recompute it from the
+        recorded pre-allocation books so profit sweeps only above the new base.
+        """
+        if self.state.get("stocks_full_allocation_realized_fixed"):
+            return False
+        rows = self.state.get("reallocations") or []
+        if not rows:
+            return False
+        row = rows[-1]
+        before = (row.get("before") or {}).get("stocks") or {}
+        stocks = self.state["books"]["stocks"]
+        transfer_cash = float(row.get("transferred") or 0)
+        old_base = float(before.get("base_capital") or before.get("starting_equity") or 0)
+        old_realized_net = float(before.get("realized_net") or 0)
+        swept = float(stocks.get("swept_total") or 0)
+        new_base = float(stocks.get("base_capital") or 0)
+        target = old_base + old_realized_net - swept + transfer_cash
+        stocks["realized_net"] = swept + target - new_base
+        self.state["stocks_full_allocation_realized_fixed"] = True
+        self.save()
+        return True
+
     def maybe_allocate_all_to_stocks(self, positions, now=None):
         """Move the disabled crypto book's money into Stocks, once per token.
 
@@ -920,8 +946,10 @@ class VirtualBooks:
         if not token or _flag(self.env.get("CRYPTO_ENABLED"), True):
             return False
         with self._lock:
-            if self.state is None or self.state.get("stocks_full_allocation_token") == token:
+            if self.state is None:
                 return False
+            if self.state.get("stocks_full_allocation_token") == token:
+                return self._repair_realized_after_allocation()
             books = self.state["books"]
             stocks, crypto = books["stocks"], books["crypto"]
             if any(book_for_position(p) == "crypto" and abs(_signed_qty(p)) > 0 for p in positions or []):
@@ -947,7 +975,12 @@ class VirtualBooks:
             # Sweep only realized profit above the new base: realized trading
             # equity is base + realized_net - swept_total, so shift realized_net
             # by the base increase to keep it equal to the actual trading money.
-            stocks["realized_net"] = float(stocks.get("realized_net") or 0) - (new_base - old_base)
+            # Target: realized trading equity = the stocks realized trading money
+            # plus the crypto trading money moved over.
+            old_realized_trading = old_base + float(stocks.get("realized_net") or 0) \
+                - float(stocks.get("swept_total") or 0)
+            target_realized_trading = old_realized_trading + transfer_cash
+            stocks["realized_net"] = float(stocks.get("swept_total") or 0) + target_realized_trading - new_base
             for key in ("cash", "vault", "starting_equity", "base_capital", "realized_net",
                         "swept_total", "day_start_equity", "day_start_trading_equity", "opening_deployed"):
                 if key in crypto or key in ("cash", "starting_equity", "base_capital"):
