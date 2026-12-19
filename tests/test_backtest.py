@@ -423,5 +423,240 @@ class LoaderTests(unittest.TestCase):
             self.assertEqual(main(["--bars", os.path.join(tmp, "missing.json")]), 2)
 
 
+# ---- backtest safeguards ---------------------------------------------------
+import random
+import time as _time
+
+from backtest import exit_is_ambiguous, split_frozen_oos, without_best_trade
+
+SLIP_1 = dict(ZERO, stock_slippage_pct=1)
+TRAIL = dict(STOCK, or_break_trail=True, or_break_trail_arm_r=1.5, or_break_trail_offset_r=1.0)
+
+
+def short_breakdown():
+    """Opening range, a short break, and the entry fill bar."""
+    bars = [bar(at(9, minute), 100.2, 100.5, 100, 100.2) for minute in range(30, 35)]
+    bars.append(bar(at(9, 35), 99.6, 99.8, 99.1, 99.2))
+    bars.append(bar(at(9, 36), 99.2, 99.4, 99.0, 99.1))
+    return bars
+
+
+def long_trail_armed():
+    """Long or_break whose trail has ratcheted to about 104.2 by 9:37."""
+    bars = [bar(at(9, m), 100, 100.2, 99.8, 100) for m in range(30, 35)]
+    bars.append(bar(at(9, 35), 100.4, 101.2, 100.3, 101.0))
+    bars.append(bar(at(9, 36), 101.0, 102.5, 100.9, 102.4))
+    bars.append(bar(at(9, 37), 102.4, 105.0, 102.3, 104.8))
+    return bars
+
+
+def prefix_fixture(days=(8, 9, 10), minutes=150, symbols=(("SPY", 100.0), ("QQQ", 200.0), ("NVDA", 50.0))):
+    """Deterministic 1-minute stock bars with many entries and exits on each day."""
+    rng = random.Random(7)
+    out = {}
+    for symbol, base in symbols:
+        rows = []
+        for day in days:
+            start = datetime(2026, 12, day, 9, 30, tzinfo=ET)
+            price = base * (1 + rng.uniform(-0.01, 0.01))
+            for i in range(minutes):
+                drift = 0.0006 if (i // 40) % 2 == 0 else -0.0006
+                o = price
+                c = price * (1 + drift + rng.gauss(0, 0.0012))
+                h = max(o, c) * (1 + abs(rng.gauss(0, 0.0006)))
+                l = min(o, c) * (1 - abs(rng.gauss(0, 0.0006)))
+                rows.append(bar(start + timedelta(minutes=i), o, h, l, c, v=rng.randint(5000, 20000)))
+                price = c
+        out[symbol] = rows
+    return out
+
+
+class LookaheadPrefixTests(unittest.TestCase):
+    def test_prefix_invariance(self):
+        started = _time.monotonic()
+        bars = prefix_fixture()
+        cutoff = datetime(2026, 12, 9, 11, 0, tzinfo=ET)
+        prefix = {s: [b for b in rows if b["t"] < cutoff] for s, rows in bars.items()}
+        self.assertTrue(all(b["t"] < cutoff for rows in prefix.values() for b in rows))
+        self.assertLess(sum(map(len, prefix.values())), sum(map(len, bars.values())))
+        costs = {"stock_slippage_pct": 0.02}
+        before = run_backtest(bars=prefix, mode="stocks", costs=costs)
+        after = run_backtest(bars=bars, mode="stocks", costs=costs)
+        keys = ("symbol", "side", "entry_time", "exit_time", "qty", "entry", "exit", "pnl", "exit_reason")
+
+        def closed_before(report):
+            return [tuple(t[k] for k in keys) for t in report["trades"]
+                    if datetime.fromisoformat(t["exit_time"]) < cutoff]
+
+        a, b = closed_before(before), closed_before(after)
+        self.assertEqual(a, b)
+        self.assertGreaterEqual(len(a), 4)
+        self.assertGreaterEqual(len({row[0] for row in a}), 2)
+        self.assertGreaterEqual(len({row[3][:10] for row in a}), 2)
+        self.assertTrue(any(datetime.fromisoformat(t["entry_time"]) >= cutoff for t in after["trades"]))
+        self.assertTrue(any(datetime.fromisoformat(t["exit_time"]) >= cutoff for t in after["trades"]))
+        self.assertLess(_time.monotonic() - started, 2.0)
+
+
+class ConservativeExitTests(unittest.TestCase):
+    def _run(self, bars, symbol="SPY", costs=None, params=None):
+        return run_backtest(bars={symbol: bars}, mode="stocks", costs=costs or ZERO,
+                            stock_params=params or STOCK, equity=100_000)
+
+    def test_exit_is_ambiguous_only_when_both_levels_trade_intrabar(self):
+        both = {"o": 100, "h": 120, "l": 90, "c": 110}
+        self.assertTrue(exit_is_ambiguous("long", both, 95, 110))
+        self.assertTrue(exit_is_ambiguous("short", both, 105, 90))
+        self.assertFalse(exit_is_ambiguous("long", both, 95, None))
+        self.assertFalse(exit_is_ambiguous("long", {"o": 94, "h": 120, "l": 90, "c": 95}, 95, 110))
+        self.assertFalse(exit_is_ambiguous("short", {"o": 106, "h": 120, "l": 80, "c": 101}, 105, 90))
+        self.assertFalse(exit_is_ambiguous("long", {"o": 100, "h": 101, "l": 90, "c": 95}, 95, 110))
+
+    def test_same_bar_stop_and_target_marks_long_trade_ambiguous(self):
+        conflict = stock_breakout()
+        conflict.append(bar(at(9, 36), 101, 130, 50, 90))
+        report = self._run(conflict)
+        self.assertEqual(len(report["trades"]), 1)
+        self.assertEqual(report["trades"][0]["exit_reason"], "stop")
+        self.assertIs(report["trades"][0]["ambiguous"], True)
+        self.assertEqual(report["ambiguous_exits"], 1)
+        self.assertIn("ambiguous exits", render_table(report))
+
+    def test_same_bar_stop_and_target_marks_short_trade_ambiguous(self):
+        bars = short_breakdown() + [bar(at(9, 37), 99.1, 110, 80, 99)]
+        report = self._run(bars, symbol="NVDA")
+        trade = report["trades"][0]
+        self.assertEqual(trade["side"], "short")
+        self.assertEqual(trade["exit_reason"], "stop")
+        self.assertIs(trade["ambiguous"], True)
+        self.assertEqual(report["ambiguous_exits"], 1)
+
+    def test_clean_exit_is_not_ambiguous(self):
+        report = self._run(stock_target_bars())
+        self.assertEqual(report["trades"][0]["exit_reason"], "target")
+        self.assertIs(report["trades"][0]["ambiguous"], False)
+        self.assertEqual(report["ambiguous_exits"], 0)
+
+    def test_gapped_long_stop_fills_at_open_minus_slippage(self):
+        trade = self._run(stock_stop_gap_bars(), costs=SLIP_1)["trades"][0]
+        self.assertEqual(trade["exit_reason"], "stop")
+        self.assertAlmostEqual(trade["exit"], 90 * 0.99)
+        self.assertIs(trade["ambiguous"], False)
+
+    def test_gapped_short_stop_fills_at_open_plus_slippage(self):
+        bars = short_breakdown() + [bar(at(9, 37), 104, 105, 103.5, 104.5)]
+        trade = self._run(bars, symbol="NVDA", costs=SLIP_1)["trades"][0]
+        self.assertEqual(trade["side"], "short")
+        self.assertEqual(trade["exit_reason"], "stop")
+        self.assertAlmostEqual(trade["exit"], 104 * 1.01)
+
+    def test_gapped_trailed_long_stop_fills_at_open_minus_slippage(self):
+        bars = long_trail_armed() + [bar(at(9, 38), 103.0, 103.2, 102.5, 102.8)]
+        trade = self._run(bars, costs=SLIP_1, params=TRAIL)["trades"][0]
+        self.assertEqual(trade["exit_reason"], "trail")
+        self.assertAlmostEqual(trade["exit"], 103.0 * 0.99)
+
+    def test_gapped_trailed_short_stop_fills_at_open_plus_slippage(self):
+        bars = [bar(at(9, m), 100.2, 100.5, 100.0, 100.2) for m in range(30, 35)]
+        bars.append(bar(at(9, 35), 99.6, 99.8, 99.1, 99.2))
+        bars.append(bar(at(9, 36), 99.2, 99.4, 97.7, 97.8))
+        bars.append(bar(at(9, 37), 97.8, 97.9, 95.2, 95.4))
+        probe = self._run(bars + [bar(at(9, 38), 95.4, 96.6, 95.3, 96.4)], symbol="NVDA", params=TRAIL)
+        self.assertEqual(probe["trades"][0]["exit_reason"], "trail")
+        trailed_stop = probe["trades"][0]["exit"]
+        gap_open = round(trailed_stop + 1.0, 2)
+        bars.append(bar(at(9, 38), gap_open, gap_open + 0.3, gap_open - 0.1, gap_open + 0.2))
+        trade = self._run(bars, symbol="NVDA", costs=SLIP_1, params=TRAIL)["trades"][0]
+        self.assertEqual(trade["side"], "short")
+        self.assertEqual(trade["exit_reason"], "trail")
+        self.assertAlmostEqual(trade["exit"], gap_open * 1.01)
+
+    def test_zero_stock_slippage_warns_and_nonzero_does_not(self):
+        zero = self._run(stock_target_bars())
+        self.assertTrue(zero["warnings"])
+        self.assertIn("stock_slippage_pct is 0", zero["warnings"][0])
+        self.assertIn("WARNING", render_table(zero))
+        slipped = self._run(stock_target_bars(), costs=SLIP_1)
+        self.assertEqual(slipped["warnings"], [])
+        self.assertNotIn("WARNING", render_table(slipped))
+        default = run_backtest(bars={"SPY": stock_target_bars()}, mode="stocks", stock_params=STOCK)
+        self.assertTrue(default["warnings"])
+
+
+class SensitivityAndOosTests(unittest.TestCase):
+    def test_without_best_trade_removes_only_the_largest_winner(self):
+        trades = [{"pnl": 100.0}, {"pnl": -40.0}, {"pnl": 300.0}, {"pnl": 50.0}, {"pnl": -10.0}]
+        out = without_best_trade(trades)
+        self.assertEqual(out["best_trade_pnl"], 300.0)
+        self.assertAlmostEqual(out["best_trade_share_pct"], 75.0)
+        self.assertEqual(out["trades"], 4)
+        self.assertAlmostEqual(out["net_pnl"], 100.0)
+        self.assertAlmostEqual(out["profit_factor"], 150.0 / 50.0)
+        self.assertAlmostEqual(out["expectancy"], 25.0)
+        self.assertEqual(len(trades), 5)
+
+    def test_without_best_trade_handles_no_winners_and_negative_net(self):
+        none = without_best_trade([{"pnl": -5.0}, {"pnl": -1.0}])
+        self.assertIsNone(none["best_trade_pnl"])
+        self.assertFalse(none["removed"])
+        self.assertEqual(none["trades"], 2)
+        losing = without_best_trade([{"pnl": 10.0}, {"pnl": -30.0}])
+        self.assertEqual(losing["best_trade_pnl"], 10.0)
+        self.assertIsNone(losing["best_trade_share_pct"])
+        self.assertAlmostEqual(losing["net_pnl"], -30.0)
+
+    def test_report_includes_without_best_trade(self):
+        report = run_backtest(bars=prefix_fixture(days=(8,), minutes=120, symbols=(("SPY", 100.0),)),
+                              mode="stocks", costs={"stock_slippage_pct": 0.02})
+        out = report["without_best_trade"]
+        wins = [t["pnl"] for t in report["trades"] if t["pnl"] > 0]
+        self.assertGreater(len(report["trades"]), 2)
+        self.assertAlmostEqual(out["best_trade_pnl"], round(max(wins), 2))
+        self.assertEqual(out["trades"], len(report["trades"]) - 1)
+        self.assertAlmostEqual(out["net_pnl"], round(report["overall"]["net_pnl"] - max(wins), 2), places=1)
+        self.assertIn("without best trade", render_table(report))
+
+    def test_split_frozen_oos_is_inclusive_and_partitions_every_bar(self):
+        bars = prefix_fixture()
+        tuning, oos = split_frozen_oos(bars, "2026-12-09", "2026-12-09")
+        self.assertEqual({b["t"].day for rows in oos.values() for b in rows}, {9})
+        self.assertEqual({b["t"].day for rows in tuning.values() for b in rows}, {8, 10})
+        total = sum(map(len, bars.values()))
+        self.assertEqual(sum(map(len, tuning.values())) + sum(map(len, oos.values())), total)
+        _tuning, tail = split_frozen_oos(bars, "2026-12-10", None)
+        self.assertEqual({b["t"].day for rows in tail.values() for b in rows}, {10})
+        with self.assertRaises(ValueError):
+            split_frozen_oos(bars)
+
+    def test_cli_exclude_oos_and_oos_only(self):
+        bars = prefix_fixture(minutes=120)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bars.json")
+            payload = {s: [dict(b, t=b["t"].isoformat()) for b in rows] for s, rows in bars.items()}
+            with open(path, "w") as handle:
+                json.dump(payload, handle)
+            reports = {}
+            for label, flag in (("all", None), ("tune", "--exclude-oos"), ("oos", "--oos-only")):
+                out = os.path.join(tmp, f"{label}.json")
+                argv = ["--mode", "stocks", "--bars", path, "--stock-slippage-pct", "0.02", "--json", out]
+                if flag:
+                    argv += [flag, "--oos-start", "2026-12-10", "--oos-end", "2026-12-10"]
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(main(argv), 0)
+                with open(out) as handle:
+                    reports[label] = json.load(handle)
+                if flag:
+                    self.assertIn("out-of-sample slice", stdout.getvalue())
+            tune_days = {t["entry_time"][:10] for t in reports["tune"]["trades"]}
+            oos_days = {t["entry_time"][:10] for t in reports["oos"]["trades"]}
+            self.assertTrue(reports["tune"]["trades"] and reports["oos"]["trades"])
+            self.assertNotIn("2026-12-10", tune_days)
+            self.assertEqual(oos_days, {"2026-12-10"})
+            self.assertEqual(reports["tune"]["oos"]["selection"], "excluding frozen OOS")
+            self.assertIsNone(reports["all"]["oos"])
+            self.assertEqual(main(["--mode", "stocks", "--bars", path, "--exclude-oos"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

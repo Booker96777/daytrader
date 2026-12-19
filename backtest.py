@@ -13,6 +13,12 @@ snapshot: 1-minute stocks, CRYPTO_BAR_MINUTES crypto.
     python backtest.py --mode stocks --symbols SPY,QQQ --stock-slippage-pct 0.02
     python backtest.py --mode crypto --days 14 --json bt.json --csv bt.csv
     python backtest.py --mode stocks --bars session.json
+
+Frozen out-of-sample slice: pick the window once, keep it out of every tuning or
+grid run with --exclude-oos, and evaluate it only at the end with --oos-only.
+
+    python backtest.py --mode stocks --days 60 --exclude-oos --oos-start 2026-12-01 --oos-end 2026-12-10
+    python backtest.py --mode stocks --days 60 --oos-only --oos-start 2026-12-01 --oos-end 2026-12-10
 """
 import argparse
 import csv
@@ -31,6 +37,18 @@ from setup_pnl import group_stats, max_drawdown_from_equity
 
 ET = ZoneInfo("America/New_York")
 RTH_OPEN = time(9, 30)
+
+# Frozen out-of-sample window (inclusive ET session dates, "YYYY-MM-DD").
+# Leave both None until a window is chosen; --oos-start/--oos-end override them.
+# Tuning and parameter grids should run with --exclude-oos so this slice stays
+# untouched, then score it once with --oos-only.
+FROZEN_OOS_START = None
+FROZEN_OOS_END = None
+
+ZERO_STOCK_SLIPPAGE_WARNING = (
+    "stock_slippage_pct is 0: stock fills assume no slippage, so results are optimistic. "
+    "Re-run with --stock-slippage-pct above 0 before trusting them."
+)
 
 
 def resolve_costs(overrides=None):
@@ -118,6 +136,30 @@ def resolve_exit(side, bar, stop, target):
     return None, None
 
 
+def exit_is_ambiguous(side, bar, stop, target):
+    """True when one bar trades through both the stop and the target.
+
+    The bar does not say which level came first, so resolve_exit assumes the
+    stop (conservative). A bar that opens past the stop or the target is not
+    ambiguous: the open settles the exit before any intrabar move. Trailed
+    positions (target=None) have no target to conflict with.
+    """
+    if target is None:
+        return False
+    opened = float(bar["o"])
+    high = float(bar["h"])
+    low = float(bar["l"])
+    stop = float(stop)
+    target = float(target)
+    if side == "long":
+        if opened <= stop or opened >= target:
+            return False
+        return low <= stop and high >= target
+    if opened >= stop or opened <= target:
+        return False
+    return high >= stop and low <= target
+
+
 def _aware(value):
     if isinstance(value, datetime):
         if value.tzinfo is None:
@@ -191,6 +233,72 @@ def _public_trade(trade):
     return out
 
 
+def _oos_date(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(ET).date() if value.tzinfo else value.date()
+    if hasattr(value, "isoformat") and not isinstance(value, str):
+        return value
+    return datetime.strptime(str(value).strip()[:10], "%Y-%m-%d").date()
+
+
+def split_frozen_oos(bars, oos_start=None, oos_end=None):
+    """Split symbol -> bars into (tuning_bars, oos_bars) by ET session date.
+
+    The frozen window runs from oos_start through oos_end, inclusive. Either
+    bound may be None for an open end. Dates default to FROZEN_OOS_START and
+    FROZEN_OOS_END. Tune on the first part only; score the second part once,
+    after tuning is finished.
+    """
+    start = _oos_date(FROZEN_OOS_START if oos_start is None else oos_start)
+    end = _oos_date(FROZEN_OOS_END if oos_end is None else oos_end)
+    if start is None and end is None:
+        raise ValueError("frozen OOS window needs oos_start and/or oos_end")
+    if start is not None and end is not None and start > end:
+        raise ValueError("oos_start must not be after oos_end")
+    tuning, oos = {}, {}
+    for symbol, rows in normalize_bars(bars).items():
+        for row in rows:
+            day = row["t"].astimezone(ET).date()
+            inside = (start is None or day >= start) and (end is None or day <= end)
+            (oos if inside else tuning).setdefault(symbol, []).append(row)
+    return tuning, oos
+
+
+def _trade_metrics(trades):
+    stats = group_stats(trades)["overall"]
+    return {
+        "trades": int(stats.get("trades") or 0),
+        "net_pnl": round(float(stats.get("net_pnl") or 0), 2),
+        "profit_factor": stats.get("profit_factor"),
+        "expectancy": round(float(stats.get("expectancy") or 0), 2),
+    }
+
+
+def without_best_trade(trades):
+    """Metrics with the single largest winning trade (pnl > 0) removed.
+
+    best_trade_share_pct is that trade's share of total net P&L when net P&L is
+    positive, else None. With no winning trade nothing is removed.
+    """
+    trades = list(trades or [])
+    total_net = sum(float(t.get("pnl") or 0) for t in trades)
+    winners = [i for i, t in enumerate(trades) if float(t.get("pnl") or 0) > 0]
+    best_pnl = None
+    kept = trades
+    if winners:
+        best_index = max(winners, key=lambda i: float(trades[i].get("pnl") or 0))
+        best_pnl = float(trades[best_index].get("pnl") or 0)
+        kept = trades[:best_index] + trades[best_index + 1:]
+    out = _trade_metrics(kept)
+    out["removed"] = best_pnl is not None
+    out["best_trade_pnl"] = None if best_pnl is None else round(best_pnl, 2)
+    out["best_trade_share_pct"] = (
+        round(best_pnl / total_net * 100, 1) if best_pnl is not None and total_net > 0 else None)
+    return out
+
+
 def render_table(report):
     """Text table: overall, each asset class, then each setup within a class."""
     costs = report.get("costs") or {}
@@ -234,6 +342,27 @@ def render_table(report):
         lines.append(row(str(stats.get("setup") or ""), str(stats.get("asset_class") or ""), stats))
     if not overall.get("trades"):
         lines.append("(no closed trades)")
+    if "ambiguous_exits" in report:
+        lines.append(f"ambiguous exits (bar touched stop and target, stop assumed): "
+                     f"{int(report.get('ambiguous_exits') or 0)}")
+    wbt = report.get("without_best_trade")
+    if wbt:
+        pf = wbt.get("profit_factor")
+        pf_text = "inf" if pf is None else f"{pf:.2f}"
+        best = wbt.get("best_trade_pnl")
+        share = wbt.get("best_trade_share_pct")
+        best_text = "none" if best is None else f"{best:,.2f}"
+        share_text = "n/a" if share is None else f"{share:.1f}% of net"
+        lines.append(
+            f"without best trade: best {best_text} ({share_text})  "
+            f"trades {int(wbt.get('trades') or 0)}  net P&L {float(wbt.get('net_pnl') or 0):,.2f}  "
+            f"PF {pf_text}  expectancy {float(wbt.get('expectancy') or 0):,.2f}")
+    oos = report.get("oos")
+    if oos:
+        lines.append(f"out-of-sample slice: {oos.get('selection')} "
+                     f"{oos.get('start') or '...'} to {oos.get('end') or '...'}")
+    for warning in report.get("warnings") or []:
+        lines.append(f"WARNING: {warning}")
     return "\n".join(lines)
 
 
@@ -260,7 +389,7 @@ class Backtester:
     """Walk bars forward. Signal on the close, fill on the next bar's open."""
 
     def __init__(self, bars=None, mode="both", symbols=None, days=30, equity=100_000,
-                 costs=None, fetcher=None, stock_params=None, crypto_params=None):
+                 costs=None, fetcher=None, stock_params=None, crypto_params=None, oos=None):
         if mode not in ("stocks", "crypto", "both"):
             raise ValueError("mode must be stocks, crypto, or both")
         self.injected = None if bars is None else normalize_bars(bars)
@@ -272,6 +401,7 @@ class Backtester:
         self.fetcher = fetcher
         self._stock_params = stock_params
         self._crypto_params = crypto_params
+        self.oos = oos
 
     def run(self):
         self.series, self.klass = self._load()
@@ -305,7 +435,19 @@ class Backtester:
             "open_positions": len(self.open),
             "halts": list(self.halts),
             **grouped,
+            "ambiguous_exits": sum(1 for t in self.trades if t.get("ambiguous")),
+            "without_best_trade": without_best_trade(self.trades),
+            "warnings": self._warnings(),
+            "oos": dict(self.oos) if self.oos else None,
         }
+
+    def _warnings(self):
+        warnings = []
+        has_stocks = self.mode in ("stocks", "both") and any(
+            asset == "stock" for asset in self.klass.values())
+        if has_stocks and float(self.costs.get("stock_slippage_pct") or 0) == 0:
+            warnings.append(ZERO_STOCK_SLIPPAGE_WARNING)
+        return warnings
 
     def _stock_params_now(self):
         if self._stock_params is not None:
@@ -414,6 +556,7 @@ class Backtester:
         trail_or = bool(pos.get("trail_or_break"))
         target = None if trail_or else pos["target"]
         reason, raw = resolve_exit(pos["side"], bar, pos["stop"], target)
+        ambiguous = bool(reason) and exit_is_ambiguous(pos["side"], bar, pos["stop"], target)
         if reason:
             if reason == "stop":
                 if (pos["asset_class"] == "crypto"
@@ -427,7 +570,7 @@ class Backtester:
                     )
                     if tighter:
                         reason = "trail"
-            self._close(pos, raw, reason, stamp)
+            self._close(pos, raw, reason, stamp, ambiguous=ambiguous)
             return
         if pos["asset_class"] == "crypto" and pos["side"] == "long":
             plan = pos["plan"]
@@ -506,7 +649,7 @@ class Backtester:
         self.open[symbol] = pos
         return pos
 
-    def _close(self, pos, raw_price, reason, stamp):
+    def _close(self, pos, raw_price, reason, stamp, ambiguous=False):
         symbol = pos["symbol"]
         self.open.pop(symbol, None)
         side = pos["side"]
@@ -541,6 +684,7 @@ class Backtester:
             "gross_pnl": gross, "fees": entry_fee + exit_fee, "pnl": net,
             "r_multiple": (net / risk) if risk > 1e-12 else None,
             "exit_reason": reason, "quality": pos.get("quality"),
+            "ambiguous": bool(ambiguous),
         })
 
     def _fresh(self, signal_time, bar_time, asset):
@@ -822,6 +966,15 @@ def main(argv=None):
     parser.add_argument("--bars", default="", help="JSON file of symbol -> bars. Skips Alpaca entirely.")
     parser.add_argument("--json", dest="json_path", default="", help="Write the report JSON here.")
     parser.add_argument("--csv", dest="csv_path", default="", help="Write closed trades as CSV here.")
+    oos_group = parser.add_mutually_exclusive_group()
+    oos_group.add_argument("--exclude-oos", action="store_true",
+                           help="Drop the frozen OOS dates before running (use for tuning/grids).")
+    oos_group.add_argument("--oos-only", action="store_true",
+                           help="Run only on the frozen OOS dates (final evaluation).")
+    parser.add_argument("--oos-start", default=None,
+                        help="First frozen OOS date, YYYY-MM-DD ET, inclusive. Default FROZEN_OOS_START.")
+    parser.add_argument("--oos-end", default=None,
+                        help="Last frozen OOS date, YYYY-MM-DD ET, inclusive. Default FROZEN_OOS_END.")
     args = parser.parse_args(argv)
     symbols = [part.strip() for part in args.symbols.split(",") if part.strip()] or None
     try:
@@ -835,10 +988,29 @@ def main(argv=None):
         "crypto_fee_pct": args.crypto_fee_pct,
         "crypto_spread_pct": args.crypto_spread_pct,
     })
+    oos = None
+    if args.exclude_oos or args.oos_only:
+        try:
+            if bars is None:
+                bars = fetch_history(args.mode, symbols or (
+                    [s.upper() for s in config.WATCHLIST] if args.mode == "stocks"
+                    else list(config.CRYPTO_WATCHLIST) if args.mode == "crypto"
+                    else [s.upper() for s in config.WATCHLIST] + list(config.CRYPTO_WATCHLIST)),
+                    args.days)
+            tuning, held = split_frozen_oos(bars, args.oos_start, args.oos_end)
+        except Exception as exc:
+            print(f"Could not apply the frozen OOS slice: {exc}", file=sys.stderr)
+            return 2
+        bars = tuning if args.exclude_oos else held
+        oos = {
+            "selection": "excluding frozen OOS" if args.exclude_oos else "frozen OOS only",
+            "start": args.oos_start or FROZEN_OOS_START,
+            "end": args.oos_end or FROZEN_OOS_END,
+        }
     try:
         report = run_backtest(
             bars=bars, mode=args.mode, symbols=symbols, days=args.days,
-            equity=args.equity, costs=costs)
+            equity=args.equity, costs=costs, oos=oos)
     except Exception as exc:
         print(f"Backtest failed: {exc}", file=sys.stderr)
         return 1

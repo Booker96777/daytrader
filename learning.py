@@ -771,8 +771,27 @@ def _split_score(trades, split):
     return sum(before), len(before), sum(after), len(after)
 
 
-def review_mode(mode, bars, base, current, run=None, budget=REVIEW_BUDGET_SECONDS, offset=0):
+def _et_date(ts):
+    return ts.astimezone(ET).date().isoformat()
+
+
+def used_oos_dates(state, mode):
+    """Dates (ET, YYYY-MM-DD) this mode already scored as out of sample. Empty for fresh state."""
+    raw = ((state or {}).get("used_oos_dates") or {})
+    if not isinstance(raw, dict):
+        return []
+    dates = raw.get(mode) or []
+    return sorted({str(d) for d in dates if d}) if isinstance(dates, (list, tuple, set)) else []
+
+
+def review_mode(mode, bars, base, current, run=None, budget=REVIEW_BUDGET_SECONDS, offset=0,
+                used_oos=None):
     """Try one-step tweaks. Accept the best in-sample one only if it also wins out of sample.
+
+    used_oos lists dates already consumed as out of sample by earlier reviews.
+    Trades that exit on those dates are left out of the out-of-sample score, so a
+    date confirms a tweak at most once. The result lists the fresh out-of-sample
+    dates it scored in 'oos_dates'.
 
     The first 70% of the window picks the candidate, the last 30% must confirm
     it by a clear margin over a minimum number of trades. Returns a result dict
@@ -792,7 +811,24 @@ def review_mode(mode, bars, base, current, run=None, budget=REVIEW_BUDGET_SECOND
 
     run = run or default_run
     t0 = time.monotonic()
-    base_in, n_in, base_out, n_out = _split_score(run(current), split)
+    used = {str(d) for d in (used_oos or [])}
+    oos_dates = sorted({_et_date(t) for t in stamps if t >= split} - used)
+    fresh = set(oos_dates)
+
+    def score(trades):
+        s_in, c_in, s_out, c_out = _split_score(trades, split)
+        if not used:
+            return s_in, c_in, s_out, c_out
+        kept = []
+        for t in trades:
+            ts = _parse_ts(t.get("exit_time"))
+            if ts is not None and ts >= split and _et_date(ts) in used:
+                continue
+            kept.append(t)
+        s_in, c_in, s_out, c_out = _split_score(kept, split)
+        return s_in, c_in, s_out, c_out
+
+    base_in, n_in, base_out, n_out = score(run(current))
     tried = []
     best = None
     candidates = neighbors(mode, current, base)
@@ -805,7 +841,7 @@ def review_mode(mode, bars, base, current, run=None, budget=REVIEW_BUDGET_SECOND
             break
         params = dict(current)
         params[key] = value
-        s_in, c_in, s_out, c_out = _split_score(run(params), split)
+        s_in, c_in, s_out, c_out = score(run(params))
         tried.append({"key": key, "value": value, "in": round(s_in, 2), "out": round(s_out, 2),
                       "trades_in": c_in, "trades_out": c_out})
         if c_in >= REVIEW_MIN_TRADES and s_in > base_in and (best is None or s_in > best["in"]):
@@ -814,7 +850,11 @@ def review_mode(mode, bars, base, current, run=None, budget=REVIEW_BUDGET_SECOND
                                           "trades_in": n_in, "trades_out": n_out},
               "tried": len(tried), "accepted": None, "candidate": best,
               "split": split.isoformat(timespec="minutes"),
+              "oos_dates": oos_dates, "excluded_oos_dates": sorted(used & {_et_date(t) for t in stamps if t >= split}),
               "seconds": round(time.monotonic() - t0, 1)}
+    if not fresh:
+        result["why"] = "every out-of-sample date in this window was already used by an earlier review"
+        return result
     if best is None:
         result["why"] = "no tweak beat the current settings in sample"
         return result
@@ -837,6 +877,10 @@ def run_review(now=None, fetcher=None, runner=None):
     now = now or datetime.now(timezone.utc)
     state = load_state()
     results = []
+    used_by_mode = state.get("used_oos_dates")
+    if not isinstance(used_by_mode, dict):
+        used_by_mode = {}
+    state["used_oos_dates"] = used_by_mode
     for mode in ("crypto", "stocks"):
         base = config.crypto_signal_params() if mode == "crypto" else dict(config.SIGNALS)
         current = apply_tuning(mode, base, (state["tuned"] or {}).get(mode) or {})
@@ -845,9 +889,13 @@ def run_review(now=None, fetcher=None, runner=None):
                        else [s.upper() for s in config.WATCHLIST])
             bars = (fetcher or fetch_history)(mode, symbols, REVIEW_DAYS[mode])
             result = review_mode(mode, bars, base, current, run=runner,
-                                 offset=now.astimezone(ET).toordinal())
+                                 offset=now.astimezone(ET).toordinal(),
+                                 used_oos=used_oos_dates(state, mode))
         except Exception as exc:
             result = {"mode": mode, "accepted": None, "why": f"review failed: {exc}"}
+        fresh = [str(d) for d in (result.get("oos_dates") or [])]
+        if fresh:
+            used_by_mode[mode] = sorted(set(used_oos_dates(state, mode)) | set(fresh))
         if result.get("accepted"):
             state["tuned"].setdefault(mode, {}).update(result["accepted"])
         results.append(result)
