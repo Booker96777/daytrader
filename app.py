@@ -28,6 +28,7 @@ from config import is_crypto_position, normalize_crypto_symbol
 from crypto_agent import CryptoTrader
 import pipeline  # dashboard pipeline view (display only)
 import research  # structured research-bias / event-avoidance hook (shrink-only)
+import event_blackout  # macro / earnings blackout for new stock entries
 
 app = Flask(__name__, static_folder="static")
 broker = Broker()
@@ -46,6 +47,7 @@ FEED_TYPES = (
     "setup_pnl", "setup_pnl_summary",
     "learning_review", "learning_lessons", "learning_error",
     "research_action",
+    "event_blackout",
 )
 
 
@@ -243,6 +245,10 @@ def state():
         out["research"] = research.status()
     except Exception as e:
         out["research"] = {"active": False, "error": str(e)}
+    try:
+        out["event_blackout"] = event_blackout.status()
+    except Exception as e:
+        out["event_blackout"] = {"enabled": None, "error": str(e)}
     out["events"] = [e for e in read_log() if e.get("type") in FEED_TYPES][-60:]
     # Display only: last event per pipeline stage and the latest decision, for the
     # dashboard's pipeline strip. It reads the log tail, so the periodic

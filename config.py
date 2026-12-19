@@ -427,6 +427,29 @@ CRYPTO_STATE_FILE = os.getenv("CRYPTO_STATE_FILE", "crypto_state.json")
 # FINRA pattern-day-trader equity floor. Under this, a 4th day trade is blocked.
 PDT_MIN_EQUITY = 25_000
 
+# --- Event blackout (new stock entries only) -----------------------------
+# Skips NEW stock entries around scheduled macro releases (FOMC decision and
+# press conference, FOMC minutes, CPI, jobs/NFP, PCE) and, per symbol, on a
+# stock's earnings date. Exits, stops, trails, and flattening are never touched.
+# EVENT_BLACKOUT_ENABLED=false turns both checks off.
+EVENT_BLACKOUT_ENABLED = _flag(os.environ, "EVENT_BLACKOUT_ENABLED", True)
+# Minutes before and after each macro release. FOMC decisions also cover the
+# 2:30 PM ET press conference (1:45 PM to 2:45 PM ET by default).
+MACRO_BLACKOUT_MINUTES = _pick(os.environ, "MACRO_BLACKOUT_MINUTES", 15, int)
+# Ad-hoc macro events without a code change: "ISM@2027-01-05T10:00;JOLTS@2027-01-06 10:00"
+# (naive times are ET), or a JSON list of strings / {"label","time"} /
+# {"label","start","end"} objects.
+MACRO_BLACKOUT_EVENTS = os.getenv("MACRO_BLACKOUT_EVENTS", "")
+EARNINGS_BLACKOUT_ENABLED = _flag(os.environ, "EARNINGS_BLACKOUT_ENABLED", True)
+# Manual earnings dates, which replace the lookup for that symbol:
+# EARNINGS_BLACKOUT_OVERRIDES=NVDA:2027-02-24,AAPL:2027-01-29
+EARNINGS_BLACKOUT_OVERRIDES = os.getenv("EARNINGS_BLACKOUT_OVERRIDES", "")
+# Also skip the next trading day after a report (after-close releases gap the next morning).
+EARNINGS_BLACKOUT_NEXT_DAY = _flag(os.environ, "EARNINGS_BLACKOUT_NEXT_DAY", False)
+# Public stockanalysis.com lookup, at most once per symbol per ET day, in the background.
+EARNINGS_LOOKUP_ENABLED = _flag(os.environ, "EARNINGS_LOOKUP_ENABLED", True)
+EARNINGS_LOOKUP_TIMEOUT_SECONDS = _pick(os.environ, "EARNINGS_LOOKUP_TIMEOUT_SECONDS", 5, float)
+
 # --- Dashboard ----------------------------------------------------------
 DASHBOARD_PORT = int(os.getenv("DASHBOARD_PORT", "8000"))
 LOG_FILE = os.getenv("LOG_FILE", "trader_log.jsonl")
