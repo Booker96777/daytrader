@@ -80,6 +80,7 @@ from zoneinfo import ZoneInfo
 
 import config
 import equity_history
+import notifier
 
 _ET = ZoneInfo("America/New_York")
 BOOKS = ("stocks", "crypto")
@@ -391,6 +392,9 @@ class VirtualBooks:
         self.state = None
         self._last_poll = 0.0
         self.reset_pending = None
+        # Last stocks marks from views(): symbol -> price. Used only to value
+        # open positions for the profit webhook's stocks_total.
+        self._stock_marks = {}
         if history_path is None:
             history_path = equity_history.history_path_for(path, self.env)
         self.history = equity_history.EquityHistory(history_path)
@@ -660,7 +664,11 @@ class VirtualBooks:
                 book["unknown_closes"] = int(book.get("unknown_closes") or 0) + 1
             if pnl is not None:
                 book["realized_net"] = float(book["realized_net"]) + pnl
-                self._sweep(name, book, symbol, pnl, fill, when)
+                row = self._sweep(name, book, symbol, pnl, fill, when)
+                if row is not None and name == "stocks":
+                    self._notify_sweep(row, symbol, price)
+            if name == "stocks":
+                self._stock_marks[symbol] = price
             if fid:
                 self.state["seen"].append(fid)
                 self.state["seen"] = self.state["seen"][-_SEEN_LIMIT:]
@@ -689,6 +697,27 @@ class VirtualBooks:
         book["sweeps"].append(row)
         book["sweeps"] = book["sweeps"][-_SWEEP_LIMIT:]
         return row
+
+    def _notify_sweep(self, row, symbol, price):
+        """Send the profit-taken webhook for a new stock sweep. Never raises."""
+        try:
+            if not notifier.enabled():
+                return
+            book = self.state["books"]["stocks"]
+            marks = dict(self._stock_marks)
+            marks[symbol] = price
+            deployed = 0.0
+            for sym, lot in (book.get("basis") or {}).items():
+                try:
+                    qty = float(lot.get("qty") or 0)
+                    mark = float(marks.get(sym) or lot.get("avg") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                deployed += qty * mark
+            total = float(book["cash"]) + deployed + float(book.get("vault") or 0)
+            notifier.notify_profit_sweep("stocks", row, stocks_total=total)
+        except Exception:
+            pass  # the alert must never block the books
 
     def _record_marker(self, name, fid, fill, side, qty, price, fee, when):
         now = datetime.now(timezone.utc)
@@ -745,6 +774,15 @@ class VirtualBooks:
                 carry.pop(sym, None)  # closed once: the pre-start basis is gone
                 changed = True
         deployed = sum(_signed_value(p) for p in held.values())
+        if name == "stocks":
+            for p in held.values():
+                try:
+                    q = abs(_signed_qty(p))
+                    mv = abs(_signed_value(p))
+                    if q > 0 and mv > 0:
+                        self._stock_marks[_pos_key(p)] = mv / q
+                except Exception:
+                    pass
         gross = sum(abs(_signed_value(p)) for p in held.values())
         unrealized = 0.0
         for sym, p in held.items():
