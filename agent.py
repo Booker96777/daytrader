@@ -10,6 +10,7 @@ import config
 import learning
 import llm
 import research
+import event_blackout
 import market
 import virtual_books
 from broker import Broker, fit_stop, held_for_orders, stop_rejection_base
@@ -452,6 +453,11 @@ class Trader:
             qty, why = self._kelly_cap(symbol, qty, side, args_reason)
             if why:
                 return self._blocked(symbol, qty, side, why)
+        # Event blackout: scheduled macro releases (FOMC, CPI, jobs, PCE) and
+        # the symbol's earnings day block NEW entries only. Fails open.
+        why = event_blackout.stock_entry_block(symbol, now=self._cycle_now)
+        if why:
+            return self._blocked(symbol, qty, side, why)
         # Research hook: macro blackouts / avoid list block, bias can only
         # shrink (multiplier clamped to [0, 1]). No-op without an active brief.
         qty, why = research.apply_stock_entry(symbol, qty, side, now=self._cycle_now)
@@ -629,6 +635,8 @@ class Trader:
     # ---- one agent cycle ------------------------------------------------
     def cycle(self, clock):
         self._cycle_now = clock.get("_now_dt") or clock.get("now")
+        # Earnings dates are fetched in the background, once per symbol per day.
+        event_blackout.warm_earnings_cache(self._cycle_now)
         acct = self._account()
         if self.risk.check_daily_loss(acct):
             log("halted", why=self.risk.halted_reason)

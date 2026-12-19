@@ -221,6 +221,35 @@ Crypto settings, all optional. Defaults are the fee-aware book, not the stock pr
 `CRYPTO_MIN_NOTIONAL`, `CRYPTO_CASH_BUFFER_PCT`, `CRYPTO_ACCOUNT_LOG_MINUTES`.
 Stock `MAX_*` and `DAILY_LOSS_LIMIT_PCT` do not change these. `MAX_TRADES_PER_DAY` is the equity cap only.
 
+## Event blackout (new stock entries)
+
+`event_blackout.py` skips NEW stock entries around scheduled macro releases and on a stock's earnings day. Exits, stops, targets, trailing stops, and end-of-day flattening never consult it, so open positions stay managed during a blackout. A blocked entry is logged as `blocked` with the reason `macro_blackout:<event>` or `earnings_blackout:<symbol>`, and `/api/state` shows the current state under `event_blackout`.
+
+Macro releases (America/New_York), blocked from 15 minutes before to 15 minutes after by default:
+
+| Release | Time (ET) | Default window (ET) | During regular hours? |
+| --- | --- | --- | --- |
+| FOMC rate decision + press conference | 2:00 PM, 2:30 PM | 1:45 PM to 2:45 PM | yes |
+| FOMC minutes | 2:00 PM | 1:45 PM to 2:15 PM | yes |
+| CPI | 8:30 AM | 8:15 AM to 8:45 AM | no (pre-market) |
+| Jobs report (NFP) | 8:30 AM | 8:15 AM to 8:45 AM | no (pre-market) |
+| PCE (Personal Income and Outlays) | 8:30 AM | 8:15 AM to 8:45 AM | no (pre-market) |
+
+The built-in dates run from December 2026 through 2027 (Fed, BLS, and BEA schedules checked Dec 19, 2026). The 2027 FOMC dates are tentative, and the 2027 minutes dates follow the Fed's three-week rule. With the default 15 minutes, the 8:30 AM releases never block a regular-hours entry; they only matter if `MACRO_BLACKOUT_MINUTES` is 60 or more. 10:00 AM releases such as ISM or JOLTS are not built in; add them with `MACRO_BLACKOUT_EVENTS`.
+
+Earnings: a stock gets no new entries on its earnings date (ET calendar day). ETFs (SPY, QQQ, IWM, SOXL, TQQQ, ...) are skipped. Dates come from `EARNINGS_BLACKOUT_OVERRIDES` first, otherwise from the public stockanalysis.com quote page, looked up at most once per symbol per ET day in a background thread with a 5-second timeout. If the lookup fails, times out, or has not finished yet, the symbol trades normally (fail open). When the page still shows the last report ("Earnings Date") instead of the next one ("Est. Earnings"), no future day is blocked for that symbol until the next date appears or an override is set. The page gives no before-open / after-close time, so the day after an after-close report is not blocked unless `EARNINGS_BLACKOUT_NEXT_DAY=true`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `EVENT_BLACKOUT_ENABLED` | `true` | Master switch for both checks |
+| `MACRO_BLACKOUT_MINUTES` | `15` | Minutes before and after each macro release |
+| `MACRO_BLACKOUT_EVENTS` | empty | Ad-hoc events: `ISM@2027-01-05T10:00;JOLTS@2027-01-06T10:00` (naive times are ET) or a JSON list |
+| `EARNINGS_BLACKOUT_ENABLED` | `true` | Earnings-day check |
+| `EARNINGS_BLACKOUT_OVERRIDES` | empty | Manual dates, e.g. `NVDA:2027-02-24,AAPL:2027-01-29` |
+| `EARNINGS_BLACKOUT_NEXT_DAY` | `false` | Also skip the next trading day after a report |
+| `EARNINGS_LOOKUP_ENABLED` | `true` | Public earnings-date lookup |
+| `EARNINGS_LOOKUP_TIMEOUT_SECONDS` | `5` | Lookup timeout |
+
 ## Railway
 
 No new required variable. Keys, `DASHBOARD_PASSWORD`, and `LIVE_TRADING` stay as they are.
