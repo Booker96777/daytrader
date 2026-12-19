@@ -402,6 +402,55 @@ class ReviewTests(LearningEnv):
         self.assertFalse(learning.review_due(sat, {}))
 
 
+class OutOfSampleTrackingTests(ReviewTests):
+    def shifted_bars(self, days):
+        return {"BTC/USD": [dict(b, t=b["t"] + timedelta(days=days)) for b in self.bars()["BTC/USD"]]}
+
+    def review(self, shift):
+        bars = self.shifted_bars(shift)
+        runner = self.runner(100, "momentum_bars", 200)
+        with patch("agent.log", lambda kind, **data: None):
+            return learning.run_review(now=NOW + timedelta(days=shift),
+                                       fetcher=lambda mode, symbols, days: bars, runner=runner)
+
+    def test_fresh_state_has_no_used_oos_dates(self):
+        self.assertEqual(learning.used_oos_dates({}, "crypto"), [])
+        self.assertEqual(learning.used_oos_dates({"used_oos_dates": None}, "stocks"), [])
+        self.assertEqual(learning.used_oos_dates(learning.load_state(), "stocks"), [])
+
+    def test_review_records_oos_dates_per_mode(self):
+        entry = self.review(0)
+        state = learning.load_state()
+        for result in entry["results"]:
+            self.assertTrue(result["oos_dates"])
+            self.assertEqual(state["used_oos_dates"][result["mode"]], result["oos_dates"])
+        crypto = next(r for r in entry["results"] if r["mode"] == "crypto")
+        self.assertEqual(list(crypto["accepted"]), ["momentum_bars"])
+
+    def test_later_review_does_not_reuse_consumed_oos_dates(self):
+        first = self.review(0)
+        used_first = set(learning.load_state()["used_oos_dates"]["crypto"])
+        second = self.review(1)
+        crypto = next(r for r in second["results"] if r["mode"] == "crypto")
+        self.assertTrue(crypto["excluded_oos_dates"])
+        self.assertTrue(set(crypto["excluded_oos_dates"]) <= used_first)
+        self.assertFalse(set(crypto["oos_dates"]) & used_first)
+        used_second = set(learning.load_state()["used_oos_dates"]["crypto"])
+        self.assertEqual(used_second, used_first | set(crypto["oos_dates"]))
+
+    def test_review_mode_skips_acceptance_when_all_oos_dates_are_used(self):
+        bars = self.bars()
+        stamps = [b["t"] for b in bars["BTC/USD"]]
+        start, end = min(stamps), max(stamps)
+        split = start + (end - start) * 0.7
+        every = sorted({t.astimezone(learning.ET).date().isoformat() for t in stamps if t >= split})
+        res = learning.review_mode("crypto", bars, self.base, self.current,
+                                   run=self.runner(100, "momentum_bars", 200), used_oos=every)
+        self.assertIsNone(res["accepted"])
+        self.assertEqual(res["oos_dates"], [])
+        self.assertIn("already used", res["why"])
+
+
 class VaultUntouchedTests(LearningEnv):
     def test_learning_reads_books_without_moving_the_vault(self):
         from test_virtual_books import T0, acct, fill
