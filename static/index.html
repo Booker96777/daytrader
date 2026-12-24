@@ -645,42 +645,87 @@ const etClock = ms => etFmt(ms, {hour: "numeric", minute: "2-digit"});
 const etDayTime = ms => etFmt(ms, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
 const etFull = ms => etFmt(ms, {month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit"}) + " ET";
 
+// Display-only US cash-session calendar. Snapshots are still recorded off hours;
+// the Stocks Equity chart just refuses to spend width on closed time.
+const EQ_HOLIDAYS = {
+  "2026-01-01":1, "2026-01-19":1, "2026-02-16":1, "2026-04-03":1, "2026-05-25":1,
+  "2026-06-19":1, "2026-07-03":1, "2026-09-07":1, "2026-11-26":1, "2026-12-25":1,
+  "2027-01-01":1, "2027-01-18":1, "2027-02-15":1, "2027-03-26":1, "2027-05-31":1,
+  "2027-06-18":1, "2027-07-05":1, "2027-09-06":1, "2027-11-25":1, "2027-12-24":1
+};
+const EQ_EARLY_CLOSE = {"2026-11-27": 13 * 60, "2026-12-24": 13 * 60, "2027-11-26": 13 * 60};
+function eqEtParts(ms) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", weekday: "short", year: "numeric", month: "2-digit",
+    day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  }).formatToParts(new Date(ms));
+  const g = type => (parts.find(p => p.type === type) || {}).value;
+  return {weekday: g("weekday"), ymd: g("year") + "-" + g("month") + "-" + g("day"),
+          mins: (+g("hour")) * 60 + (+g("minute"))};
+}
+function eqIsStockSession(ms) {
+  const p = eqEtParts(ms);
+  if (p.weekday === "Sat" || p.weekday === "Sun" || EQ_HOLIDAYS[p.ymd]) return false;
+  const close = EQ_EARLY_CLOSE[p.ymd] || (16 * 60);
+  return p.mins >= (9 * 60 + 30) && p.mins < close;
+}
+function eqSessionPoints(pts) {
+  const session = pts.filter(p => eqIsStockSession(p.t));
+  return session.length ? session : pts;   // brand-new books can start on a weekend
+}
+function eqLastSession(pts) {
+  if (!pts.length) return pts;
+  const day = eqEtParts(pts[pts.length - 1].t).ymd;
+  const same = pts.filter(p => eqEtParts(p.t).ymd === day);
+  return same.length ? same : pts;
+}
+
 // Turn the API chart block into what we draw for one range. Pure function.
 function eqModel(range, chart, nowMs) {
-  const pts = ((chart && chart.points) || []).map(p => ({
+  const raw = ((chart && chart.points) || []).map(p => ({
     t: Date.parse(p.ts), eq: Number(p.equity), cash: Number(p.cash), dep: Number(p.deployed),
     day: Number(p.day_pnl), tot: Number(p.total_pnl), vault: p.vault == null ? NaN : Number(p.vault)
   })).filter(p => isFinite(p.t) && isFinite(p.eq)).sort((a, b) => a.t - b.t);
-  if (!pts.length) return null;
-  // Display-only: drop an isolated one-point spike/dip (>5%) that snaps straight back on the next snapshot.
+  if (!raw.length) return null;
+  const pts = raw.slice();
+  // Display-only: drop an isolated one-point spike/dip that snaps straight back.
+  // >5% catches bad quotes. A smaller snap-back (>=$150 and >=0.4%) catches fill-
+  // timing holes such as 96847.48 at 11:39 AM ET, where deployed vanished for one
+  // snapshot and cash caught up on the next print. A loss that stays is kept.
   {
     const keep = [];
     for (let i = 0; i < pts.length; i++) {
       const a = keep.length ? keep[keep.length - 1] : null, b = pts[i], c = pts[i + 1];
       if (a && c && a.eq && b.eq) {
-        const jump = Math.abs(b.eq - a.eq) / Math.abs(a.eq);
+        const jumpAbs = Math.abs(b.eq - a.eq);
+        const jump = jumpAbs / Math.abs(a.eq);
         const back = Math.abs(c.eq - a.eq) / Math.abs(a.eq);
         const sameSide = (b.eq - a.eq) * (c.eq - a.eq) >= 0;
-        if (jump > 0.05 && back < Math.min(0.02, jump / 3)) continue;   // isolated blip: gone again on the next point
+        const quoteBlip = jump > 0.05 && back < Math.min(0.02, jump / 3);
+        const cashFlat = isFinite(a.cash) && isFinite(b.cash) && Math.abs(b.cash - a.cash) < 1;
+        const cashCatchup = isFinite(c.cash) && Math.abs((c.cash - b.cash) - (a.eq - b.eq)) <= Math.max(25, jumpAbs * 0.15);
+        const fillHole = jumpAbs >= 150 && jump > 0.004 && back < Math.min(0.0015, jump / 4) && cashFlat && cashCatchup;
+        if (quoteBlip || fillHole) continue;   // isolated blip: gone again on the next point
       }
       keep.push(b);
     }
     pts.length = 0; Array.prototype.push.apply(pts, keep);
   }
+  const session = eqSessionPoints(pts);
   const marks = ((chart && chart.markers) || []).map(m => Object.assign({}, m, {t: Date.parse(m.ts), eq: Number(m.equity)}))
     .filter(m => isFinite(m.t) && isFinite(m.eq)).sort((a, b) => a.t - b.t);
-  const lastT = pts[pts.length - 1].t;
+  const lastT = session[session.length - 1].t;
   const span = EQ_SPAN[range] || Infinity;
-  const cutoff = span === Infinity ? -Infinity : Math.max(lastT, nowMs || 0) - span;
-  let line = pts.filter(p => p.t >= cutoff);
-  const before = pts.filter(p => p.t < cutoff);
+  const cutoff = span === Infinity ? -Infinity : lastT - span;
+  let line = session.filter(p => p.t >= cutoff);
+  const before = session.filter(p => p.t < cutoff);
   const carry = before.length ? before[before.length - 1] : null;
+  if (!line.length) line = range === "1H" ? session.filter(p => p.t >= lastT - 3600e3) : eqLastSession(session);
+  if (!line.length) line = session.slice();
   let base, startT;
-  if (!line.length) {            // nothing inside the window: show the last known level flat
-    line = [carry]; base = carry.eq; startT = carry.t;
-  } else if (carry) {            // the curve enters the window at the carried-over equity
-    base = carry.eq; startT = cutoff;
-    line = [{t: cutoff, eq: carry.eq, synthetic: true}].concat(line);
+  if (carry && line.length && line[0].t >= cutoff) {
+    base = carry.eq; startT = line[0].t;
+    line = [{t: carry.t, eq: carry.eq, synthetic: true}].concat(line);
   } else {
     base = line[0].eq; startT = line[0].t;
   }
@@ -690,7 +735,7 @@ function eqModel(range, chart, nowMs) {
   return {
     range, line, base, startT, endT: last.t, last, delta, pct: base ? delta / base * 100 : 0,
     marks: marks.filter(m => m.t >= startT - 1000 && m.t <= last.t + 60e3),
-    total: pts.length, totalMarks: marks.length, early: line.length < 3
+    total: raw.length, totalMarks: marks.length, early: line.length < 3
   };
 }
 function eqMarkColor(m) {
@@ -709,7 +754,7 @@ function eqAgo(ms) {
 // Build clean OHLC candles from the (already spike-filtered) equity line.
 // Fixed-time buckets sized so a phone still gets fine 1-minute candles on 1H
 // (up to 76 bars) and the series uses the whole plot width.
-// empty buckets (overnight / closed gaps) are skipped and the rest are spaced evenly.
+// Off-hours snapshots are dropped in eqModel, empty buckets are skipped, and the rest are spaced evenly.
 const EQ_BUCKETS = [60e3, 2*60e3, 3*60e3, 5*60e3, 10*60e3, 15*60e3, 20*60e3, 30*60e3, 45*60e3, 3600e3, 90*60e3, 2*3600e3, 3*3600e3, 4*3600e3, 6*3600e3, 8*3600e3, 12*3600e3, 86400e3, 2*86400e3, 3*86400e3, 7*86400e3];
 function eqBucketLabel(ms) {
   const m = ms / 60e3;

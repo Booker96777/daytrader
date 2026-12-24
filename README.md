@@ -377,7 +377,11 @@ its own persisted curve:
   the book's equity, drawn on the curve and shown in a hover tooltip (ET);
 * the curve is green above the period baseline and red below it, with a dashed
   baseline; the `1H` / `1D` / `7D` / `ALL` buttons pick the period, and the
-  choice survives the 10-second refresh and page reloads.
+  choice survives the 10-second refresh and page reloads. The Stocks Equity
+  chart draws regular-session candles only (weekdays 9:30 AM ET to the close,
+  skipping overnight, weekends, and NYSE holidays) so closed hours do not fill
+  the plot. Isolated one-snapshot fill holes that snap back on the next print
+  are left off the display; a loss that stays is kept.
 
 The history is written next to `VIRTUAL_BOOKS_FILE`
 (`virtual_books_history.json`), so with `VIRTUAL_BOOKS_FILE=/data/virtual_books.json`
