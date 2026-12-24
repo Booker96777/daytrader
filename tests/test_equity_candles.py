@@ -43,6 +43,8 @@ class EquityCandlePageTests(unittest.TestCase):
         self.assertIn("EQ_BUCKETS = [60e3", html)
         self.assertIn("eqIsStockSession", html)
         self.assertIn("fillHole", html)
+        self.assertIn("eqflat", html)
+        self.assertIn("inactive", html)
 
 
 class EquityCandleBuilderTests(unittest.TestCase):
@@ -166,6 +168,22 @@ class EquitySessionModelTests(unittest.TestCase):
         ], "markers": []}
         stayed = run_model("1H", real, "2026-12-24T16:40:04Z")
         self.assertEqual([p["eq"] for p in stayed["line"]], [97559.90, 96847.48, 96850.00])
+
+        flatten = {"points": [
+            pt("2026-12-24T17:51:15Z", 97437.67, cash=44274.24, deployed=53163.43),
+            pt("2026-12-24T17:51:25Z", 96649.78, cash=50141.62, deployed=46508.16),
+            pt("2026-12-24T17:51:35Z", 97439.55, cash=97439.55, deployed=0.0),
+        ], "markers": []}
+        flat_kept = run_model("1H", flatten, "2026-12-24T17:51:35Z")
+        self.assertEqual([p["eq"] for p in flat_kept["line"]], [97437.67, 97439.55])
+
+        flatten_loss = {"points": [
+            pt("2026-12-24T17:51:15Z", 97437.67, cash=44274.24, deployed=53163.43),
+            pt("2026-12-24T17:51:25Z", 96649.78, cash=50141.62, deployed=46508.16),
+            pt("2026-12-24T17:51:35Z", 96660.00, cash=96660.00, deployed=0.0),
+        ], "markers": []}
+        stayed_flat = run_model("1H", flatten_loss, "2026-12-24T17:51:35Z")
+        self.assertEqual([p["eq"] for p in stayed_flat["line"]], [97437.67, 96649.78, 96660.00])
 
     def test_after_the_close_one_hour_shows_the_last_session_hour(self):
         chart = {"points": [

@@ -690,8 +690,9 @@ function eqModel(range, chart, nowMs) {
   const pts = raw.slice();
   // Display-only: drop an isolated one-point spike/dip that snaps straight back.
   // >5% catches bad quotes. A smaller snap-back (>=$150 and >=0.4%) catches fill-
-  // timing holes such as 96847.48 at 11:39 AM ET, where deployed vanished for one
-  // snapshot and cash caught up on the next print. A loss that stays is kept.
+  // timing holes: 96847.48 at 11:39 AM ET, and 96649.78 at 12:51 PM ET during the
+  // flatten, when cash and deployed were mid-update for one snapshot. A loss that
+  // stays on the next print is kept.
   {
     const keep = [];
     for (let i = 0; i < pts.length; i++) {
@@ -700,11 +701,8 @@ function eqModel(range, chart, nowMs) {
         const jumpAbs = Math.abs(b.eq - a.eq);
         const jump = jumpAbs / Math.abs(a.eq);
         const back = Math.abs(c.eq - a.eq) / Math.abs(a.eq);
-        const sameSide = (b.eq - a.eq) * (c.eq - a.eq) >= 0;
         const quoteBlip = jump > 0.05 && back < Math.min(0.02, jump / 3);
-        const cashFlat = isFinite(a.cash) && isFinite(b.cash) && Math.abs(b.cash - a.cash) < 1;
-        const cashCatchup = isFinite(c.cash) && Math.abs((c.cash - b.cash) - (a.eq - b.eq)) <= Math.max(25, jumpAbs * 0.15);
-        const fillHole = jumpAbs >= 150 && jump > 0.004 && back < Math.min(0.0015, jump / 4) && cashFlat && cashCatchup;
+        const fillHole = jumpAbs >= 150 && jump > 0.004 && back < Math.min(0.0015, jump / 4);
         if (quoteBlip || fillHole) continue;   // isolated blip: gone again on the next point
       }
       keep.push(b);
@@ -840,14 +838,23 @@ function drawEquity(name) {
     const cx = pl + slot * (i + 0.5);
     const col = c.close >= c.open ? EQ_COLOR.up : EQ_COLOR.down;
     const yO = Y(c.open), yC = Y(c.close);
-    let top = Math.min(yO, yC), hgt = Math.abs(yC - yO);
-    if (hgt < 2) { top = (yO + yC) / 2 - 1; hgt = 2; }
     const yH = Y(c.high), yL = Y(c.low);
-    let g = '<g class="eqcandle ' + (c.close >= c.open ? "up" : "down") + '">';
-    g += '<line class="eqwickglow" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="2" stroke-opacity=".3" filter="url(#' + id + '-cglow)"/>';
-    g += '<rect class="eqbodyglow" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '" fill-opacity=".4" filter="url(#' + id + '-cglow)"/>';
-    g += '<line class="eqwick" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="1.15" shape-rendering="crispEdges"/>';
-    g += '<rect class="eqbody" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '"/></g>';
+    const bodyPx = Math.abs(yC - yO), rangePx = Math.abs(yL - yH);
+    // Flat or barely moved buckets used to get a 2px body, which read as a row
+    // of dots. Draw those inactive stretches as one straight line instead.
+    const inactive = bodyPx < 2.4 && rangePx < 3.2;
+    let g = '<g class="eqcandle ' + (inactive ? "flat" : (c.close >= c.open ? "up" : "down")) + '">';
+    if (inactive) {
+      const y = (yO + yC) / 2;
+      g += '<line class="eqflat" x1="' + f(pl + slot * i) + '" x2="' + f(pl + slot * (i + 1)) + '" y1="' + f(y) + '" y2="' + f(y) + '" stroke="' + col + '" stroke-width="1.6" stroke-linecap="butt"/>';
+    } else {
+      let top = Math.min(yO, yC), hgt = Math.max(bodyPx, 2);
+      g += '<line class="eqwickglow" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="2" stroke-opacity=".3" filter="url(#' + id + '-cglow)"/>';
+      g += '<rect class="eqbodyglow" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '" fill-opacity=".4" filter="url(#' + id + '-cglow)"/>';
+      g += '<line class="eqwick" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="1.15" shape-rendering="crispEdges"/>';
+      g += '<rect class="eqbody" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '"/>';
+    }
+    g += '</g>';
     out += g;
     return {x: cx, c, y: yC};
   });
