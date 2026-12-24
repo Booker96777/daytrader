@@ -41,6 +41,8 @@ class EquityCandlePageTests(unittest.TestCase):
         self.assertIn("const maxN = iw < 420 ? 76 : 92", html)
         self.assertIn("slot * 0.71", html)
         self.assertIn("EQ_BUCKETS = [60e3", html)
+        self.assertIn("eqIsStockSession", html)
+        self.assertIn("fillHole", html)
 
 
 class EquityCandleBuilderTests(unittest.TestCase):
@@ -96,6 +98,85 @@ class EquityCandleBuilderTests(unittest.TestCase):
         self.assertEqual(len(candles), 50)
         for prev, cur in zip(candles, candles[1:]):
             self.assertEqual(cur["open"], prev["close"])
+
+
+def run_model(range_name, chart, now_iso):
+    html = page()
+    start = html.index("const EQ_SPAN")
+    end = html.index("function eqMarkColor")
+    script = html[start:end] + """
+const model = eqModel(%s, %s, Date.parse(%s));
+process.stdout.write(JSON.stringify(model));
+""" % (json.dumps(range_name), json.dumps(chart), json.dumps(now_iso))
+    try:
+        out = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise unittest.SkipTest("node is not installed")
+    return json.loads(out.stdout)
+
+
+def pt(ts, equity, cash=None, deployed=0.0):
+    cash = equity if cash is None else cash
+    return {"ts": ts, "equity": equity, "cash": cash, "deployed": deployed, "day_pnl": 0.0, "total_pnl": 0.0}
+
+
+class EquitySessionModelTests(unittest.TestCase):
+    def test_overnight_weekend_and_holiday_snapshots_leave_the_line(self):
+        chart = {"points": [
+            pt("2026-12-24T16:00:00Z", 97600.0),          # Thu 11:00 AM ET
+            pt("2026-12-24T21:30:00Z", 97600.0),          # Thu 4:30 PM ET, after the early close
+            pt("2026-12-25T16:00:00Z", 97600.0),          # Christmas
+            pt("2026-12-26T16:00:00Z", 97600.0),          # Saturday
+            pt("2026-12-28T15:00:00Z", 97640.0),          # Mon 10:00 AM ET
+        ], "markers": [], "baseline": 100000.0}
+        model = run_model("ALL", chart, "2026-12-28T15:00:00Z")
+        stamps = [p["t"] for p in model["line"] if not p.get("synthetic")]
+        self.assertEqual(stamps, [
+            1798128000000,  # 2026-12-24 16:00 UTC
+            1798470000000,  # 2026-12-28 15:00 UTC
+        ])
+        self.assertTrue(all(abs(p["eq"] - 96847.48) > 1 for p in model["line"]))
+
+    def test_one_day_window_keeps_the_prior_session_and_drops_the_night(self):
+        chart = {"points": [
+            pt("2026-12-23T18:00:00Z", 97700.0),  # Wed 1:00 PM ET
+            pt("2026-12-23T22:00:00Z", 97700.0),  # Wed 5:00 PM ET
+            pt("2026-12-24T03:00:00Z", 97700.0),  # Wed 10:00 PM ET
+            pt("2026-12-24T15:00:00Z", 97620.0),  # Thu 10:00 AM ET
+            pt("2026-12-24T17:00:00Z", 97550.0),  # Thu 12:00 PM ET
+        ], "markers": []}
+        model = run_model("1D", chart, "2026-12-24T17:00:00Z")
+        eqs = [p["eq"] for p in model["line"] if not p.get("synthetic")]
+        self.assertEqual(eqs, [97700.0, 97620.0, 97550.0])
+        self.assertGreaterEqual(model["startT"], 1798048800000)  # Wed 1:00 PM ET
+
+    def test_fill_hole_that_snaps_back_is_omitted_and_a_real_loss_stays(self):
+        hole = {"points": [
+            pt("2026-12-24T16:39:45Z", 97559.90, cash=29957.98, deployed=67601.93),
+            pt("2026-12-24T16:39:53Z", 96847.48, cash=29957.98, deployed=66889.50),
+            pt("2026-12-24T16:40:04Z", 97541.99, cash=30672.94, deployed=66869.05),
+        ], "markers": []}
+        kept = run_model("1H", hole, "2026-12-24T16:40:04Z")
+        self.assertEqual([p["eq"] for p in kept["line"]], [97559.90, 97541.99])
+
+        real = {"points": [
+            pt("2026-12-24T16:39:45Z", 97559.90, cash=29957.98, deployed=67601.93),
+            pt("2026-12-24T16:39:53Z", 96847.48, cash=29957.98, deployed=66889.50),
+            pt("2026-12-24T16:40:04Z", 96850.00, cash=29957.98, deployed=66892.02),
+        ], "markers": []}
+        stayed = run_model("1H", real, "2026-12-24T16:40:04Z")
+        self.assertEqual([p["eq"] for p in stayed["line"]], [97559.90, 96847.48, 96850.00])
+
+    def test_after_the_close_one_hour_shows_the_last_session_hour(self):
+        chart = {"points": [
+            pt("2026-12-23T19:30:00Z", 97600.0),  # Wed 2:30 PM ET
+            pt("2026-12-23T20:15:00Z", 97640.0),  # Wed 3:15 PM ET
+            pt("2026-12-23T20:50:00Z", 97610.0),  # Wed 3:50 PM ET
+            pt("2026-12-24T02:00:00Z", 97610.0),  # Wed 9:00 PM ET
+        ], "markers": []}
+        model = run_model("1H", chart, "2026-12-24T02:00:00Z")
+        eqs = [p["eq"] for p in model["line"] if not p.get("synthetic")]
+        self.assertEqual(eqs, [97640.0, 97610.0])
 
 
 if __name__ == "__main__":
