@@ -707,7 +707,8 @@ function eqAgo(ms) {
   return Math.round(s / 86400) + "d ago";
 }
 // Build clean OHLC candles from the (already spike-filtered) equity line.
-// Fixed-time buckets sized so the chart shows about 22-34 candles (fewer on narrow screens);
+// Fixed-time buckets sized so a phone still gets fine 1-minute candles on 1H
+// (up to 76 bars) and the series uses the whole plot width.
 // empty buckets (overnight / closed gaps) are skipped and the rest are spaced evenly.
 const EQ_BUCKETS = [60e3, 2*60e3, 3*60e3, 5*60e3, 10*60e3, 15*60e3, 20*60e3, 30*60e3, 45*60e3, 3600e3, 90*60e3, 2*3600e3, 3*3600e3, 4*3600e3, 6*3600e3, 8*3600e3, 12*3600e3, 86400e3, 2*86400e3, 3*86400e3, 7*86400e3];
 function eqBucketLabel(ms) {
@@ -727,7 +728,18 @@ function eqCandles(line, maxN) {
       if (!c) { c = {k, start: k * size, end: (k + 1) * size, open: p.eq, high: p.eq, low: p.eq, close: p.eq, t0: p.t, t1: p.t, n: 0}; map.set(k, c); }
       c.high = Math.max(c.high, p.eq); c.low = Math.min(c.low, p.eq); c.close = p.eq; c.t1 = p.t; c.n++;
     }
-    return Array.from(map.values()).sort((a, b) => a.k - b.k);
+    const cs = Array.from(map.values()).sort((a, b) => a.k - b.k);
+    // Snapshots are sparse: a 1-minute bucket often holds a single print, so
+    // open == close and the bar collapses to a dash. The next bucket then opens
+    // at its own first print, which hides the move between prints. Carry the
+    // previous close forward as this candle's open so that move is the body.
+    for (let i = 1; i < cs.length; i++) {
+      const prev = cs[i - 1].close;
+      cs[i].open = prev;
+      cs[i].high = Math.max(cs[i].high, prev);
+      cs[i].low = Math.min(cs[i].low, prev);
+    }
+    return cs;
   };
   const minN = Math.min(22, maxN - 6);
   let best = null;
