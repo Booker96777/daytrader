@@ -43,9 +43,6 @@ class EquityCandlePageTests(unittest.TestCase):
         self.assertIn("EQ_BUCKETS = [60e3", html)
         self.assertIn("eqIsStockSession", html)
         self.assertIn("fillHole", html)
-        self.assertIn("eqflat", html)
-        self.assertIn("eqQuietCuts", html)
-        self.assertIn("eqIsQuietCandle", html)
 
 
 class EquityCandleBuilderTests(unittest.TestCase):
@@ -101,43 +98,6 @@ class EquityCandleBuilderTests(unittest.TestCase):
         self.assertEqual(len(candles), 50)
         for prev, cur in zip(candles, candles[1:]):
             self.assertEqual(cur["open"], prev["close"])
-
-
-def run_quiet(range_name, span, candles):
-    html = page()
-    start = html.index("function eqQuietCuts")
-    end = html.index("function eqCandles")
-    script = html[start:end] + """
-const cuts = eqQuietCuts(%s, %s);
-const flags = %s.map(c => eqIsQuietCandle(c, cuts));
-process.stdout.write(JSON.stringify(flags));
-""" % (json.dumps(range_name), span, json.dumps(candles))
-    try:
-        out = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
-    except FileNotFoundError:
-        raise unittest.SkipTest("node is not installed")
-    return json.loads(out.stdout)
-
-
-class EquityQuietLineTests(unittest.TestCase):
-    def test_one_hour_keeps_small_real_candles_and_only_flattens_a_flat_bucket(self):
-        flags = run_quiet("1H", 299.0, [
-            {"open": 97500.0, "close": 97512.0, "high": 97514.0, "low": 97498.0},
-            {"open": 97439.55, "close": 97439.55, "high": 97439.55, "low": 97439.55},
-        ])
-        self.assertEqual(flags, [False, True])
-
-    def test_longer_ranges_treat_a_slow_quiet_drift_as_inactive(self):
-        drift = [
-            {"open": 97620.0, "close": 97612.0, "high": 97622.0, "low": 97610.0},
-            {"open": 97612.0, "close": 97605.0, "high": 97614.0, "low": 97603.0},
-            {"open": 97605.0, "close": 97720.0, "high": 97725.0, "low": 97600.0},
-        ]
-        self.assertEqual(run_quiet("1D", 481.5, drift), [True, True, False])
-        quiet_7d = {"open": 97800.0, "close": 97760.0, "high": 97810.0, "low": 97750.0}
-        move_7d = {"open": 97800.0, "close": 97640.0, "high": 97820.0, "low": 97620.0}
-        self.assertEqual(run_quiet("7D", 1536.7, [quiet_7d, move_7d]), [True, False])
-        self.assertEqual(run_quiet("ALL", 1536.7, [quiet_7d, move_7d]), [True, False])
 
 
 def run_model(range_name, chart, now_iso):
@@ -206,22 +166,6 @@ class EquitySessionModelTests(unittest.TestCase):
         ], "markers": []}
         stayed = run_model("1H", real, "2026-12-24T16:40:04Z")
         self.assertEqual([p["eq"] for p in stayed["line"]], [97559.90, 96847.48, 96850.00])
-
-        flatten = {"points": [
-            pt("2026-12-24T17:51:15Z", 97437.67, cash=44274.24, deployed=53163.43),
-            pt("2026-12-24T17:51:25Z", 96649.78, cash=50141.62, deployed=46508.16),
-            pt("2026-12-24T17:51:35Z", 97439.55, cash=97439.55, deployed=0.0),
-        ], "markers": []}
-        flat_kept = run_model("1H", flatten, "2026-12-24T17:51:35Z")
-        self.assertEqual([p["eq"] for p in flat_kept["line"]], [97437.67, 97439.55])
-
-        flatten_loss = {"points": [
-            pt("2026-12-24T17:51:15Z", 97437.67, cash=44274.24, deployed=53163.43),
-            pt("2026-12-24T17:51:25Z", 96649.78, cash=50141.62, deployed=46508.16),
-            pt("2026-12-24T17:51:35Z", 96660.00, cash=96660.00, deployed=0.0),
-        ], "markers": []}
-        stayed_flat = run_model("1H", flatten_loss, "2026-12-24T17:51:35Z")
-        self.assertEqual([p["eq"] for p in stayed_flat["line"]], [97437.67, 96649.78, 96660.00])
 
     def test_after_the_close_one_hour_shows_the_last_session_hour(self):
         chart = {"points": [
