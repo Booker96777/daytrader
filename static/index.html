@@ -761,6 +761,16 @@ function eqBucketLabel(ms) {
   return (m / 1440) + "d";
 }
 // Trade-marker dots (formerly .eqmark) and the end-of-line pulse dot (formerly .eqpulse) are intentionally not drawn: Booker asked for clean charts with no blips.
+function eqQuietCuts(range, span) {
+  // 1H already reads as candles; only a truly flat bucket becomes a line.
+  // Longer ranges treat a small step as quiet so a slow drift is one straight line.
+  if (range === "1H") return {body: 1.5, wick: 2.5};
+  if (range === "1D") return {body: 24, wick: 30};
+  return {body: Math.max(55, span * 0.038), wick: Math.max(80, span * 0.055)};
+}
+function eqIsQuietCandle(c, cuts) {
+  return Math.abs(c.close - c.open) <= cuts.body && (c.high - c.low) <= cuts.wick;
+}
 function eqCandles(line, maxN) {
   if (!line.length) return [];
   const build = size => {
@@ -834,30 +844,39 @@ function drawEquity(name) {
   const bodyW = Math.max(2, Math.min(slot * 0.71, 22));
   let out = '<defs><filter id="' + id + '-cglow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="0.75"/></filter></defs>';
   out += '<line class="eqbase" x1="' + pl + '" x2="' + (W - pr) + '" y1="' + f(by) + '" y2="' + f(by) + '" stroke="#6f8fd0" stroke-opacity=".45" stroke-dasharray="3 5" style="filter:drop-shadow(0 0 2px rgba(111,143,208,.6))"/>';
-  const cgeo = candles.map((c, i) => {
+  const cuts = eqQuietCuts(st.range, Math.max(hi - lo, 1));
+  const quiet = candles.map(c => eqIsQuietCandle(c, cuts));
+  const cgeo = [];
+  for (let i = 0; i < candles.length; ) {
+    if (quiet[i]) {
+      let j = i;
+      while (j + 1 < candles.length && quiet[j + 1]) j++;
+      const startEq = candles[i].open, endEq = candles[j].close;
+      const col = endEq >= startEq ? EQ_COLOR.up : EQ_COLOR.down;
+      const x0 = pl + slot * i, x1 = pl + slot * (j + 1);
+      out += '<line class="eqflat" x1="' + f(x0) + '" x2="' + f(x1) + '" y1="' + f(Y(startEq)) + '" y2="' + f(Y(endEq)) + '" stroke="' + col + '" stroke-width="1.7" stroke-linecap="butt"/>';
+      for (let k = i; k <= j; k++) {
+        const c = candles[k];
+        cgeo.push({x: pl + slot * (k + 0.5), c, y: Y(c.close)});
+      }
+      i = j + 1;
+      continue;
+    }
+    const c = candles[i];
     const cx = pl + slot * (i + 0.5);
     const col = c.close >= c.open ? EQ_COLOR.up : EQ_COLOR.down;
     const yO = Y(c.open), yC = Y(c.close);
+    let top = Math.min(yO, yC), hgt = Math.max(Math.abs(yC - yO), 2);
     const yH = Y(c.high), yL = Y(c.low);
-    const bodyPx = Math.abs(yC - yO), rangePx = Math.abs(yL - yH);
-    // Flat or barely moved buckets used to get a 2px body, which read as a row
-    // of dots. Draw those inactive stretches as one straight line instead.
-    const inactive = bodyPx < 2.4 && rangePx < 3.2;
-    let g = '<g class="eqcandle ' + (inactive ? "flat" : (c.close >= c.open ? "up" : "down")) + '">';
-    if (inactive) {
-      const y = (yO + yC) / 2;
-      g += '<line class="eqflat" x1="' + f(pl + slot * i) + '" x2="' + f(pl + slot * (i + 1)) + '" y1="' + f(y) + '" y2="' + f(y) + '" stroke="' + col + '" stroke-width="1.6" stroke-linecap="butt"/>';
-    } else {
-      let top = Math.min(yO, yC), hgt = Math.max(bodyPx, 2);
-      g += '<line class="eqwickglow" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="2" stroke-opacity=".3" filter="url(#' + id + '-cglow)"/>';
-      g += '<rect class="eqbodyglow" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '" fill-opacity=".4" filter="url(#' + id + '-cglow)"/>';
-      g += '<line class="eqwick" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="1.15" shape-rendering="crispEdges"/>';
-      g += '<rect class="eqbody" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '"/>';
-    }
-    g += '</g>';
+    let g = '<g class="eqcandle ' + (c.close >= c.open ? "up" : "down") + '">';
+    g += '<line class="eqwickglow" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="2" stroke-opacity=".3" filter="url(#' + id + '-cglow)"/>';
+    g += '<rect class="eqbodyglow" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '" fill-opacity=".4" filter="url(#' + id + '-cglow)"/>';
+    g += '<line class="eqwick" x1="' + f(cx) + '" x2="' + f(cx) + '" y1="' + f(yH) + '" y2="' + f(yL) + '" stroke="' + col + '" stroke-width="1.15" shape-rendering="crispEdges"/>';
+    g += '<rect class="eqbody" x="' + f(cx - bodyW / 2) + '" y="' + f(top) + '" width="' + f(bodyW) + '" height="' + f(hgt) + '" rx="1.5" fill="' + col + '"/></g>';
     out += g;
-    return {x: cx, c, y: yC};
-  });
+    cgeo.push({x: cx, c, y: yC});
+    i++;
+  }
   out += '<text x="' + pl + '" y="' + (pt - 4) + '" fill="#7f95bd" font-size="10" font-family="monospace">' + esc(usd(hi - padY)) + "</text>";
   out += '<text x="' + pl + '" y="' + (H - 3) + '" fill="#7f95bd" font-size="10" font-family="monospace">' + esc(usd(lo + padY)) + "</text>";
   out += '<g class="eqcross" style="display:none"><rect y="0" height="' + H + '" width="' + f(slot) + '" fill="#ffe156" fill-opacity=".06"/><line y1="0" y2="' + H + '" stroke="#ffe156" stroke-opacity=".35" stroke-width="1" stroke-dasharray="2 3"/></g>';

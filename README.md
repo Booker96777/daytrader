@@ -382,7 +382,8 @@ its own persisted curve:
   skipping overnight, weekends, and NYSE holidays) so closed hours do not fill
   the plot. Isolated one-snapshot fill holes that snap back on the next print
   are left off the display; a loss that stays is kept. Flat or barely moved
-  stretches are drawn as a straight line instead of a row of dots.
+  stretches, including a slow drift across neighboring quiet buckets, are
+  drawn as one continuous straight line instead of a row of dots.
 
 The history is written next to `VIRTUAL_BOOKS_FILE`
 (`virtual_books_history.json`), so with `VIRTUAL_BOOKS_FILE=/data/virtual_books.json`
